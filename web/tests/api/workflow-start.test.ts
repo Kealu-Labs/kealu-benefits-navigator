@@ -61,8 +61,15 @@ const _createdSessionIds: string[] = [];
  * Request Cookie header is ignored by the next/headers mock which reads
  * `_sessionCookies` directly).
  */
-function makeStartRequest(sessionId?: string): Request {
+function makeStartRequest(sessionId: string = `entered-${Date.now()}-${Math.random()}`, opts: { entered?: boolean } = {}): Request {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  // Pilot ingress: start refuses a session that has not entered. Tests that are not
+  // about the gate get an entered session; a session a test made is left as it is.
+  if (!sessionStore.get(sessionId)) {
+    sessionStore.create(sessionId);
+    if (opts.entered !== false) sessionStore.update(sessionId, { entered: true });
+    _createdSessionIds.push(sessionId);
+  }
   if (sessionId) {
     headers['Cookie'] = `session=${sessionId}`;
     _sessionCookies['session'] = sessionId;
@@ -82,6 +89,7 @@ function seedCompleteSession(sessionId: string): void {
   _sessionCookies['session'] = sessionId;
   sessionStore.create(sessionId);
   sessionStore.update(sessionId, {
+    entered: true,
     vars: { zip_code: '77001', annual_income: '42000', household_profile: 'Single adult' },
   });
   _createdSessionIds.push(sessionId);
@@ -212,7 +220,7 @@ describe('POST /api/workflow/start', () => {
     _sessionCookies['session'] = sessionId;
     sessionStore.create(sessionId);
     // Only partial vars — missing annual_income and household_profile
-    sessionStore.update(sessionId, { vars: { zip_code: '77001' } });
+    sessionStore.update(sessionId, { entered: true, vars: { zip_code: '77001' } });
     _createdSessionIds.push(sessionId);
 
     const req = makeStartRequest(sessionId);
@@ -323,6 +331,7 @@ describe('POST /api/workflow/start', () => {
     const sessionId = `income-embed-test-${Date.now()}`;
     _sessionCookies['session'] = sessionId;
     sessionStore.create(sessionId);
+    sessionStore.update(sessionId, { entered: true });
     sessionStore.update(sessionId, {
       vars: { zip_code: '77001', annual_income: '50000', household_profile: 'Single adult' },
     });
@@ -340,6 +349,7 @@ describe('POST /api/workflow/start', () => {
     const sessionId = `round-trip-test-${Date.now()}`;
     _sessionCookies['session'] = sessionId;
     sessionStore.create(sessionId);
+    sessionStore.update(sessionId, { entered: true });
     sessionStore.update(sessionId, {
       vars: { zip_code: '77001', annual_income: '50000', household_profile: 'Single adult' },
     });
@@ -357,6 +367,7 @@ describe('POST /api/workflow/start', () => {
     const sessionId = `double-enrich-test-${Date.now()}`;
     _sessionCookies['session'] = sessionId;
     sessionStore.create(sessionId);
+    sessionStore.update(sessionId, { entered: true });
     sessionStore.update(sessionId, {
       vars: {
         zip_code: '77001',

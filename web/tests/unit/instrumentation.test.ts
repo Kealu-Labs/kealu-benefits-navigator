@@ -4,6 +4,7 @@
  * These tests FAIL before implementation (module does not exist).
  * Validates: UUID v4 regex pattern, orphan sweep logic, startup hook guard.
  */
+import { _resetIngressGuard } from '@/lib/ingress';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('fs/promises', () => ({
@@ -78,11 +79,20 @@ describe('register()', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     // Ensure we're in Node runtime
     process.env.NEXT_RUNTIME = 'nodejs';
+    process.env.TRUSTED_PROXY_HOPS = '1';
+    _resetIngressGuard();
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
     delete process.env.NEXT_RUNTIME;
+    delete process.env.TRUSTED_PROXY_HOPS;
+    _resetIngressGuard();
+  });
+
+  it('refuses to start when TRUSTED_PROXY_HOPS is unset', async () => {
+    delete process.env.TRUSTED_PROXY_HOPS;
+    await expect(register()).rejects.toThrow(/TRUSTED_PROXY_HOPS must be set/);
   });
 
   it('deletes stale UUID v4 directories older than 30 minutes', async () => {

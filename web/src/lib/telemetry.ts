@@ -55,6 +55,12 @@ const DIAGNOSTIC_FIELDS = [
   'source',
   'resolved',
   'ok',
+  'centreId',
+  'codeWindow',
+  'outcome',
+  'networkClass',
+  'sessionHash',
+  'time',
 ] as const;
 
 export type DiagnosticField = (typeof DIAGNOSTIC_FIELDS)[number];
@@ -162,3 +168,23 @@ export function logSession(
 
 /** Exported for tests asserting the allowlist has not silently grown. */
 export const _DIAGNOSTIC_FIELDS = DIAGNOSTIC_FIELDS;
+
+/**
+ * The only field names permitted on the alert channel. An alert holds the
+ * caller address so its owner can judge it; that is why this is a separate
+ * channel and not the access log. Routing `channel: "alert"` lines to the
+ * secops monitor and keeping them out of the diagnostic stream is a deploy concern.
+ */
+const ALERT_FIELDS = ['alertId', 'alertType', 'alertState', 'centreId', 'address', 'time'] as const;
+const ALERT_FIELD_SET: ReadonlySet<string> = new Set(ALERT_FIELDS);
+
+/** Emit an alert event. Unknown fields are dropped. Never pass the code or any applicant data. */
+export function logAlert(event: string, fields: Record<string, unknown> = {}): void {
+  const emitted: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (ALERT_FIELD_SET.has(key)) emitted[key] = value;
+  }
+  console.log(JSON.stringify({ ...emitted, level: 'warn', channel: 'alert', event }));
+}
+
+export const _ALERT_FIELDS = ALERT_FIELDS;

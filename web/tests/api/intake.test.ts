@@ -26,8 +26,23 @@ vi.mock('next/headers', () => ({
 
 // This import fails until web/src/app/api/intake/route.ts is created.
 import { POST, GET } from '@/app/api/intake/route';
+import { sessionStore } from '@/lib/session-store';
+import { randomUUID } from 'crypto';
 
-function makeIntakeRequest(message: string, sessionId?: string): Request {
+/**
+ * Pilot ingress: intake refuses a session that has not entered. Tests that are
+ * not about the gate start from an entered session, as a real applicant does
+ * after POST /api/session/enter.
+ */
+function enteredSession(): string {
+  const id = randomUUID();
+  sessionStore.create(id);
+  sessionStore.update(id, { entered: true });
+  _sessionCookies['session'] = id;
+  return id;
+}
+
+function makeIntakeRequest(message: string, sessionId: string | undefined = _sessionCookies['session'] ?? enteredSession()): Request {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (sessionId) headers['Cookie'] = `session=${sessionId}`;
   return new Request('http://localhost/api/intake', {
@@ -38,7 +53,7 @@ function makeIntakeRequest(message: string, sessionId?: string): Request {
 }
 
 /** Build a POST request that edits a previously-answered field directly. */
-function makeEditRequest(key: string, value: string, sessionId?: string): Request {
+function makeEditRequest(key: string, value: string, sessionId: string | undefined = _sessionCookies['session'] ?? enteredSession()): Request {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (sessionId) headers['Cookie'] = `session=${sessionId}`;
   return new Request('http://localhost/api/intake', {
@@ -49,7 +64,7 @@ function makeEditRequest(key: string, value: string, sessionId?: string): Reques
 }
 
 /** Build a GET request for the answers snapshot. */
-function makeGetRequest(sessionId?: string): Request {
+function makeGetRequest(sessionId: string | undefined = _sessionCookies['session'] ?? enteredSession()): Request {
   const headers: Record<string, string> = {};
   if (sessionId) headers['Cookie'] = `session=${sessionId}`;
   return new Request('http://localhost/api/intake', { method: 'GET', headers });
@@ -76,13 +91,15 @@ describe('POST /api/intake', () => {
 
   // ── Cookie handling ────────────────────────────────────────────────────────
 
-  it('creates a new session when cookie is absent and still returns 200', async () => {
-    const req = makeIntakeRequest('Hello');
+  it('refuses a request with no session cookie and creates no session', async () => {
+    const req = new Request('http://localhost/api/intake', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'Hello' }),
+    });
     const res = await POST(req);
-    expect(res.status).toBe(200);
-    // Should have set a cookie for the new session
-    const hasCookieSet = _setCookieCalls.some((c) => c.name === 'session');
-    expect(hasCookieSet).toBe(true);
+    expect(res.status).toBe(403);
+    expect(_setCookieCalls.some((c) => c.name === 'session')).toBe(false);
   });
 
   // ── Field extraction ───────────────────────────────────────────────────────
@@ -272,7 +289,8 @@ describe('intake progress / answers snapshot / edit / resume', () => {
   });
 
   it('GET on a cookieless request returns an empty snapshot (no session created)', async () => {
-    const snap = await (await GET(makeGetRequest())).json();
+    const req = new Request('http://localhost/api/intake', { method: 'GET' });
+    const snap = await (await GET(req)).json();
     expect(snap).toEqual({ answers: [], next: null, step: null });
   });
 

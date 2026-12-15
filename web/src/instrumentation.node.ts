@@ -9,6 +9,7 @@
 // Next.js treats instrumentation.node.(ts|js) as Node.js-only and never
 // attempts to bundle it for the Edge Runtime.
 
+import { getIngressGuard } from '@/lib/ingress';
 import { readdir, stat, rm } from 'fs/promises';
 import path from 'path';
 import { logStartupChecks } from '@/lib/kvr-checker';
@@ -62,6 +63,9 @@ async function sweepOrphanRunDirs(): Promise<void> {
 /** Called by register() after confirming NEXT_RUNTIME === 'nodejs'. */
 export async function initNodeRuntime(): Promise<void> {
   logStartupChecks();
+  // Refuse to start when ingress settings are invalid (code mode without a secret,
+  // or a secret under 32 bytes). The error names settings, never values.
+  getIngressGuard();
   await sweepOrphanRunDirs();
   console.log(
     JSON.stringify({
