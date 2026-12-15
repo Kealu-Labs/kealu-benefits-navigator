@@ -120,6 +120,47 @@ describe('failure velocity throttle (one bucket for all callers)', () => {
   });
 });
 
+describe('two throttle buckets', () => {
+  it('a flood from outside the allowlist leaves an allowlisted address entering', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings(), clock.now);
+    g.allowAddress('AUSTIN_A', '10.1.1.1');
+    for (let i = 0; i < 6; i++) g.attempt('WRONGCODE' + i, `198.51.100.${i}`);
+    expect(g.attempt('WRONGCODE9', '198.51.100.99').outcome).toBe('rate-limited'); // off bucket is tripped
+    const code = deriveCode(SECRET_A, win(clock.now()));
+    expect(g.attempt(code, '10.1.1.1').outcome).toBe('valid');
+  });
+
+  it('the allowlist bucket trips on its own failures and does not slow other callers', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings(), clock.now);
+    g.allowAddress('AUSTIN_A', '10.1.1.1');
+    for (let i = 0; i < 6; i++) g.attempt('WRONGCODE' + i, '10.1.1.1');
+    expect(g.attempt('WRONGCODE9', '10.1.1.1').outcome).toBe('rate-limited');
+    expect(g.attempt(deriveCode(SECRET_A, win(clock.now())), '203.0.113.9').outcome).toBe('valid');
+  });
+
+  it('a breach in either bucket raises failure_velocity', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings(), clock.now);
+    g.allowAddress('AUSTIN_A', '10.1.1.1');
+    const types = (addr: string) => {
+      const out: string[] = [];
+      for (let i = 0; i < 6; i++) out.push(...g.attempt('WRONGCODE' + i, addr).alerts.map((a) => a.type));
+      return out;
+    };
+    expect(types('10.1.1.1')).toContain('failure_velocity');
+    expect(types('198.51.100.1')).toContain('failure_velocity');
+  });
+
+  it('is not keyed on a single address: many off-allowlist addresses share one bucket', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings(), clock.now);
+    for (let i = 0; i < 6; i++) g.attempt('WRONGCODE' + i, `198.51.100.${i}`);
+    expect(g.attempt('WRONGCODE9', '192.0.2.77').outcome).toBe('rate-limited');
+  });
+});
+
 describe('off-allowlist valid code', () => {
   it('is allowed and raises an alert, once per centre, address and 24 h', () => {
     const clock = makeClock();
@@ -323,17 +364,19 @@ describe('the unknown address is never a real address', () => {
 });
 
 describe('staff secret failures', () => {
-  it('limits failed tries per centre, and a wrong secret on one centre does not limit another', () => {
+  it('limits failed tries per centre and caller address; another address and another centre are not limited', () => {
     const clock = makeClock();
     const g = new IngressGuard(
       settings({ staffSecrets: new Map([['AUSTIN_A', SECRET_A], ['AUSTIN_B', SECRET_B]]) }),
       clock.now,
     );
-    for (let i = 0; i < 6; i++) expect(g.checkStaffSecret('AUSTIN_A', 'bad' + i)).toBe('bad');
-    expect(g.checkStaffSecret('AUSTIN_A', SECRET_A)).toBe('limited');
-    expect(g.checkStaffSecret('AUSTIN_B', SECRET_B)).toBe('ok');
+    for (let i = 0; i < 6; i++) expect(g.checkStaffSecret('AUSTIN_A', 'bad' + i, '203.0.113.9')).toBe('bad');
+    expect(g.checkStaffSecret('AUSTIN_A', SECRET_A, '203.0.113.9')).toBe('limited');
+    // No centre lockout: staff at another address still get in, and so does another centre.
+    expect(g.checkStaffSecret('AUSTIN_A', SECRET_A, '10.1.1.1')).toBe('ok');
+    expect(g.checkStaffSecret('AUSTIN_B', SECRET_B, '203.0.113.9')).toBe('ok');
     clock.advance(11_000);
-    expect(g.checkStaffSecret('AUSTIN_A', SECRET_A)).toBe('ok');
+    expect(g.checkStaffSecret('AUSTIN_A', SECRET_A, '203.0.113.9')).toBe('ok');
   });
 
   it('knows only configured staff centres', () => {

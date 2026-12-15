@@ -289,11 +289,17 @@ describe('POST /api/staff/allow', () => {
     }
   });
 
-  it('limits failed staff-secret tries per centre with 429', async () => {
+  it('limits failed staff-secret tries per centre and caller address with 429, and no centre lockout', async () => {
     for (let i = 0; i < 6; i++) {
       expect((await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: 'bad' + i }))).status).toBe(401);
     }
     expect((await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: STAFF }))).status).toBe(429);
+    const other = new Request('http://localhost/api/staff/allow', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.8.8.8' },
+      body: JSON.stringify({ centreId: 'AUSTIN_A', staffSecret: STAFF, address: '203.0.113.9' }),
+    });
+    expect((await staffAllow(other)).status).toBe(200);
   });
 
   it('logs each allowlist addition on the alert channel with centre, address and time', async () => {
