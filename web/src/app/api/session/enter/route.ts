@@ -76,6 +76,8 @@ export async function POST(req: Request): Promise<Response> {
       alertState: a.state,
       centreId: a.centreId,
       address: a.address,
+      capType: a.capType,
+      suppressed: a.suppressed,
     });
   }
 

@@ -28,7 +28,8 @@ export type AlertType =
   | 'failure_velocity'
   | 'per_code_cap'
   | 'staff_page_use'
-  | 'rotation_failure';
+  | 'rotation_failure'
+  | 'alerts_capped';
 
 export type AlertState = 'OPEN' | 'CONFIRMED-LEGITIMATE' | 'SUSPECT' | 'NO-ACTION';
 
@@ -48,6 +49,8 @@ export interface IngressSettings {
    * Required: there is no default, because a wrong count lets a caller choose its own address.
    */
   trustedProxyHops: number;
+  /** Most alerts kept per centre. Past it, one summary alert per hour stands for the rest. */
+  alertCapPerCentre: number;
   /** centre id -> secret */
   centreSecrets: ReadonlyMap<string, string>;
   /** centre id -> staff secret */
@@ -62,6 +65,10 @@ export interface IngressAlert {
   /** Kept with the alert for the owner to judge; never in the access log. */
   address: string;
   raisedAt: number;
+  /** On an alerts_capped summary: the alert type whose cap was reached. */
+  capType?: AlertType;
+  /** On an alerts_capped summary: how many alerts of that type were not stored this hour. */
+  suppressed?: number;
 }
 
 export interface EntryResult {
@@ -154,6 +161,7 @@ export function loadIngressSettings(env: Record<string, string | undefined> = pr
     offAllowlistFactor: intSetting(env, 'OFF_ALLOWLIST_FACTOR', 0.5, 0.1, 1),
     allowlistTtlS: intSetting(env, 'ALLOWLIST_TTL_S', 86_400, 60, 604_800),
     trustedProxyHops: requiredIntSetting(env, 'TRUSTED_PROXY_HOPS', 0, 5),
+    alertCapPerCentre: intSetting(env, 'ALERT_CAP_PER_CENTRE', 200, 10, 10_000),
     centreSecrets,
     staffSecrets,
   };
@@ -185,6 +193,11 @@ export function normaliseCode(raw: string): string {
   return raw.toUpperCase().replace(/[\s-]/g, '');
 }
 
+/** A centre secret the server can derive codes from: a string of at least 32 bytes. */
+function usableSecret(secret: unknown): secret is string {
+  return typeof secret === 'string' && Buffer.byteLength(secret, 'utf8') >= MIN_SECRET_BYTES;
+}
+
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
   const bb = Buffer.from(b);
@@ -201,6 +214,9 @@ export class IngressGuard {
   private readonly _alertedAt = new Map<string, number>();
   private readonly _capAlerted = new Set<string>();
   private readonly _alerts = new Map<string, IngressAlert>();
+  /** Stored alerts per centre and alert type, so a flood of one type cannot suppress another. */
+  private readonly _alertCounts = new Map<string, number>();
+  private readonly _summaries = new Map<string, IngressAlert>();
 
   constructor(
     readonly settings: IngressSettings,
@@ -238,6 +254,7 @@ export class IngressGuard {
     const current = this._windowNumber(this._clock());
     let found: { centreId: string; window: number } | null = null;
     for (const [centreId, secret] of this.settings.centreSecrets) {
+      if (!usableSecret(secret)) continue; // reported by _checkRotation
       for (const w of [current, current - 1]) {
         if (safeEqual(code, deriveCode(secret, w)) && found === null) {
           found = { centreId, window: w };
@@ -247,15 +264,70 @@ export class IngressGuard {
     return found;
   }
 
+  /**
+   * Rotation failure: the server cannot derive a centre's current code at request time
+   * because that centre's secret is missing or unusable, or code mode has no centre at all.
+   * Raises one alert per centre per hour. The start-up check refuses such settings, so this
+   * covers settings that change or are damaged after start.
+   */
+  private _checkRotation(address: string, now: number): IngressAlert[] {
+    const out: IngressAlert[] = [];
+    const hour = Math.floor(now / 3_600_000);
+    const bad: string[] = [];
+    for (const [centreId, secret] of this.settings.centreSecrets) {
+      if (!usableSecret(secret)) bad.push(centreId);
+    }
+    if (this.settings.mode === 'code' && this.settings.centreSecrets.size === 0) bad.push('ALL');
+    for (const centreId of bad) {
+      const a = this._raise('rotation_failure', centreId, address, `rot|${centreId}|${hour}`, now);
+      if (a) out.push(a);
+    }
+    return out;
+  }
+
   private _pruneFailures(now: number): void {
     const cutoff = now - this.settings.failVelocityWindowS * 1000;
     while (this._failures.length > 0 && this._failures[0] <= cutoff) this._failures.shift();
   }
 
   private _raise(type: AlertType, centreId: string, address: string, dedupeKey: string, now: number): IngressAlert | null {
+    // A dedupe entry older than 24 h can no longer suppress anything, so drop it.
+    for (const [k, t] of this._alertedAt) {
+      if (now - t >= 86_400_000) {
+        this._alertedAt.delete(k);
+        this._summaries.delete(k);
+      }
+    }
     const last = this._alertedAt.get(dedupeKey);
     if (last !== undefined && now - last < 86_400_000) return null;
     this._alertedAt.set(dedupeKey, now);
+
+    const countKey = `${centreId}|${type}`;
+    const stored = this._alertCounts.get(countKey) ?? 0;
+    if (stored >= this.settings.alertCapPerCentre) {
+      // Past the cap for this centre and type nothing more of that type is stored. One stored
+      // summary alert per centre, type and hour stands for the rest and counts them.
+      const summaryKey = `capped|${centreId}|${type}|${Math.floor(now / 3_600_000)}`;
+      const existing = this._summaries.get(summaryKey);
+      if (existing) {
+        existing.suppressed = (existing.suppressed ?? 0) + 1;
+        return null;
+      }
+      const summary: IngressAlert = {
+        id: randomUUID(),
+        type: 'alerts_capped',
+        state: 'OPEN',
+        centreId,
+        address: UNKNOWN_ADDRESS,
+        raisedAt: now,
+        capType: type,
+        suppressed: 1,
+      };
+      this._alertedAt.set(summaryKey, now);
+      this._summaries.set(summaryKey, summary);
+      this._alerts.set(summary.id, summary);
+      return summary;
+    }
     const alert: IngressAlert = {
       id: randomUUID(),
       type,
@@ -266,12 +338,19 @@ export class IngressGuard {
     };
     // An alert never closes by timeout, so it is never evicted here.
     this._alerts.set(alert.id, alert);
+    this._alertCounts.set(countKey, stored + 1);
     return alert;
   }
 
-  /** Raise an alert for staff page use. Not deduplicated beyond 24 h per centre and address. */
-  raiseStaffAlert(centreId: string, address: string): IngressAlert | null {
-    return this._raise('staff_page_use', centreId, address, `staff|${centreId}|${address}`, this._clock());
+  /**
+   * Raise an alert for staff page use. A failed try (`ok` false) stores at most one alert per
+   * centre per hour, whatever the source address, so a caller who knows only a centre id cannot
+   * fill the store. A successful try is deduplicated per centre and address for 24 h.
+   */
+  raiseStaffAlert(centreId: string, address: string, ok: boolean): IngressAlert | null {
+    const now = this._clock();
+    const key = ok ? `staff|${centreId}|${address}` : `staffbad|${centreId}|${Math.floor(now / 3_600_000)}`;
+    return this._raise('staff_page_use', centreId, address, key, now);
   }
 
   getAlert(id: string): IngressAlert | undefined {
@@ -320,7 +399,7 @@ export class IngressGuard {
   attempt(rawCode: string, address: string): EntryResult {
     const now = this._clock();
     const s = this.settings;
-    const alerts: IngressAlert[] = [];
+    const alerts: IngressAlert[] = this._checkRotation(address, now);
 
     // One bucket for all callers. A try during the wait is refused, not queued.
     if (now < this._nextAllowedAt) {

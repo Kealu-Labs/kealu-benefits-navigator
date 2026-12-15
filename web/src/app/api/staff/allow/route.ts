@@ -51,7 +51,7 @@ export async function POST(req: Request): Promise<Response> {
     centreId,
     outcome: check === 'ok' ? 'valid' : check === 'limited' ? 'rate-limited' : 'invalid',
   });
-  const a = guard.raiseStaffAlert(centreId, caller);
+  const a = guard.raiseStaffAlert(centreId, caller, check === 'ok');
   if (a) {
     logAlert('ingress_alert', {
       time: new Date(a.raisedAt).toISOString(),
@@ -60,6 +60,8 @@ export async function POST(req: Request): Promise<Response> {
       alertState: a.state,
       centreId,
       address: caller,
+      capType: a.capType,
+      suppressed: a.suppressed,
     });
   }
   if (check === 'limited') {
