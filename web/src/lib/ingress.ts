@@ -42,6 +42,11 @@ export interface IngressSettings {
   /** Multiplier applied to the per-code cap for an address not on the allowlist. */
   offAllowlistFactor: number;
   allowlistTtlS: number;
+  /**
+   * Number of trusted proxies in front of the app. The caller address is the value
+   * that many places from the right of X-Forwarded-For. 0 means the header is not trusted.
+   */
+  trustedProxyHops: number;
   /** centre id -> secret */
   centreSecrets: ReadonlyMap<string, string>;
   /** centre id -> staff secret */
@@ -74,12 +79,19 @@ const CENTRE_ID_RE = /^[A-Z0-9_]{1,32}$/;
 const MIN_SECRET_BYTES = 32;
 const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-function intSetting(env: Record<string, string | undefined>, name: string, fallback: number): number {
+/** Read a numeric setting and refuse a value outside [min, max], so a typo cannot disable a limit. */
+function intSetting(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
   const raw = env[name];
   if (raw === undefined || raw === '') return fallback;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) {
-    throw new Error(`ingress: setting ${name} must be a positive number`);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    throw new Error(`ingress: setting ${name} must be a number from ${min} to ${max}`);
   }
   return n;
 }
@@ -116,13 +128,14 @@ export function loadIngressSettings(env: Record<string, string | undefined> = pr
 
   return {
     mode: rawMode,
-    rotationWindowS: intSetting(env, 'ROTATION_WINDOW_S', 600),
-    failVelocityLimit: intSetting(env, 'FAIL_VELOCITY_LIMIT', 5),
-    failVelocityWindowS: intSetting(env, 'FAIL_VELOCITY_WINDOW_S', 60),
-    failWaitS: intSetting(env, 'FAIL_WAIT_S', 10),
-    perCodeCap: intSetting(env, 'PER_CODE_CAP', 60),
-    offAllowlistFactor: intSetting(env, 'OFF_ALLOWLIST_FACTOR', 0.5),
-    allowlistTtlS: intSetting(env, 'ALLOWLIST_TTL_S', 86_400),
+    rotationWindowS: intSetting(env, 'ROTATION_WINDOW_S', 600, 60, 3600),
+    failVelocityLimit: intSetting(env, 'FAIL_VELOCITY_LIMIT', 5, 1, 20),
+    failVelocityWindowS: intSetting(env, 'FAIL_VELOCITY_WINDOW_S', 60, 10, 3600),
+    failWaitS: intSetting(env, 'FAIL_WAIT_S', 10, 1, 300),
+    perCodeCap: intSetting(env, 'PER_CODE_CAP', 60, 1, 1000),
+    offAllowlistFactor: intSetting(env, 'OFF_ALLOWLIST_FACTOR', 0.5, 0.1, 1),
+    allowlistTtlS: intSetting(env, 'ALLOWLIST_TTL_S', 86_400, 60, 604_800),
+    trustedProxyHops: intSetting(env, 'TRUSTED_PROXY_HOPS', 1, 0, 5),
     centreSecrets,
     staffSecrets,
   };
@@ -163,7 +176,9 @@ function safeEqual(a: string, b: string): boolean {
 export class IngressGuard {
   private readonly _failures: number[] = [];
   private _nextAllowedAt = 0;
+  /** Keyed by centre and address, so one centre's staff cannot allowlist an address for another. */
   private readonly _allowlist = new Map<string, number>();
+  private readonly _staffFailures = new Map<string, number[]>();
   private readonly _codeCounts = new Map<string, number>();
   private readonly _alertedAt = new Map<string, number>();
   private readonly _capAlerted = new Set<string>();
@@ -178,19 +193,20 @@ export class IngressGuard {
     return Math.floor(nowMs / 1000 / this.settings.rotationWindowS);
   }
 
-  isAllowlisted(address: string): boolean {
-    const exp = this._allowlist.get(address);
+  isAllowlisted(centreId: string, address: string): boolean {
+    const key = `${centreId}|${address}`;
+    const exp = this._allowlist.get(key);
     if (exp === undefined) return false;
     if (this._clock() >= exp) {
-      this._allowlist.delete(address);
+      this._allowlist.delete(key);
       return false;
     }
     return true;
   }
 
-  /** Add an address with the allowlist expiry. */
-  allowAddress(address: string): void {
-    this._allowlist.set(address, this._clock() + this.settings.allowlistTtlS * 1000);
+  /** Add an address for one centre with the allowlist expiry. */
+  allowAddress(centreId: string, address: string): void {
+    this._allowlist.set(`${centreId}|${address}`, this._clock() + this.settings.allowlistTtlS * 1000);
   }
 
   /**
@@ -244,38 +260,60 @@ export class IngressGuard {
   /** CONFIRMED-LEGITIMATE closes the alert and adds its address with the allowlist expiry. */
   confirmLegitimate(id: string): IngressAlert | null {
     const alert = this._alerts.get(id);
-    if (!alert || alert.state !== 'OPEN') return null;
+    if (!alert || alert.state !== 'OPEN' || alert.type !== 'off_allowlist_valid_code') return null;
     alert.state = 'CONFIRMED-LEGITIMATE';
-    this.allowAddress(alert.address);
+    this.allowAddress(alert.centreId, alert.address);
     return alert;
   }
 
-  /** Verify the staff secret for a centre in constant time. */
-  checkStaffSecret(centreId: string, presented: string): boolean {
+  /** True when `centreId` has a staff secret, so callers can reject any other value first. */
+  isKnownStaffCentre(centreId: string): boolean {
+    return this.settings.staffSecrets.has(centreId);
+  }
+
+  /**
+   * Verify the staff secret for a centre in constant time. Failures are limited per
+   * centre with the same limit and wait as entry: 'limited' means the try was refused unread.
+   */
+  checkStaffSecret(centreId: string, presented: string): 'ok' | 'bad' | 'limited' {
     const secret = this.settings.staffSecrets.get(centreId);
-    const ok = safeEqual(presented, secret ?? '');
-    return secret !== undefined && ok;
+    if (secret === undefined) return 'bad';
+    const now = this._clock();
+    const cutoff = now - this.settings.failVelocityWindowS * 1000;
+    const fails = (this._staffFailures.get(centreId) ?? []).filter((t) => t > cutoff);
+    if (fails.length > this.settings.failVelocityLimit) {
+      const last = fails[fails.length - 1];
+      if (now - last < this.settings.failWaitS * 1000) {
+        this._staffFailures.set(centreId, fails);
+        return 'limited';
+      }
+    }
+    const ok = safeEqual(presented, secret);
+    if (!ok) fails.push(now);
+    this._staffFailures.set(centreId, fails);
+    return ok ? 'ok' : 'bad';
   }
 
   /** Make one entry attempt. `address` is held in memory for the allowlist and alert only. */
   attempt(rawCode: string, address: string): EntryResult {
     const now = this._clock();
     const s = this.settings;
-    const allowlisted = this.isAllowlisted(address);
-    const networkClass = allowlisted ? 'allowlisted' : 'other';
     const alerts: IngressAlert[] = [];
 
     // One bucket for all callers. A try during the wait is refused, not queued.
     if (now < this._nextAllowedAt) {
       return {
         outcome: 'rate-limited',
-        networkClass,
+        networkClass: 'other',
         retryAfterS: Math.max(1, Math.ceil((this._nextAllowedAt - now) / 1000)),
         alerts,
       };
     }
 
     const match = this._match(normaliseCode(rawCode));
+    // The allowlist is per centre, so the class is known only once a code names its centre.
+    const allowlisted = match ? this.isAllowlisted(match.centreId, address) : false;
+    const networkClass = allowlisted ? 'allowlisted' : 'other';
     let result: EntryResult;
 
     if (!match) {
@@ -340,9 +378,18 @@ export function _resetIngressGuard(): void {
   delete g.ingressGuard;
 }
 
-/** Best-effort caller address from the proxy header. Never logged. */
-export function callerAddress(req: Request): string {
-  const xff = req.headers.get('x-forwarded-for');
-  const first = xff?.split(',')[0]?.trim();
-  return first && first.length <= 64 ? first : 'unknown';
+/**
+ * Caller address as the trusted proxy saw it: the value `hops` places from the right of
+ * X-Forwarded-For, because each trusted proxy appends the address it received from, and
+ * everything to the left is client-chosen. With 0 hops the header is ignored. Never logged
+ * except on the alert channel.
+ */
+export function callerAddress(req: Request, hops: number): string {
+  if (hops < 1) return 'unknown';
+  const parts = (req.headers.get('x-forwarded-for') ?? '')
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  const picked = parts[parts.length - hops];
+  return picked && picked.length <= 64 ? picked : 'unknown';
 }

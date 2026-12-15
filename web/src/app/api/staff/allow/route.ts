@@ -38,16 +38,23 @@ export async function POST(req: Request): Promise<Response> {
     return NextResponse.json({ error: 'Unavailable' }, { status: 500 });
   }
 
-  const caller = callerAddress(req);
-  const ok = guard.checkStaffSecret(centreId, staffSecret);
+  // Nothing the caller chose is logged, stored or alerted until the centre id is one we configured.
+  if (!guard.isKnownStaffCentre(centreId)) {
+    return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
+  }
+
+  const caller = callerAddress(req, guard.settings.trustedProxyHops);
+  const check = guard.checkStaffSecret(centreId, staffSecret);
   logDiagnostic('ingress_staff_use', {
+    time: new Date().toISOString(),
     route: '/api/staff/allow',
     centreId,
-    outcome: ok ? 'valid' : 'invalid',
+    outcome: check === 'ok' ? 'valid' : check === 'limited' ? 'rate-limited' : 'invalid',
   });
   const a = guard.raiseStaffAlert(centreId, caller);
   if (a) {
     logAlert('ingress_alert', {
+      time: new Date(a.raisedAt).toISOString(),
       alertId: a.id,
       alertType: a.type,
       alertState: a.state,
@@ -55,18 +62,32 @@ export async function POST(req: Request): Promise<Response> {
       address: caller,
     });
   }
-  if (!ok) return NextResponse.json({ error: 'Not accepted' }, { status: 401 });
+  if (check === 'limited') {
+    return NextResponse.json({ error: 'Too many tries. Wait and try again.' }, { status: 429 });
+  }
+  if (check !== 'ok') return NextResponse.json({ error: 'Not accepted' }, { status: 401 });
+
+  const added = (alertId: string | undefined, address: string, state?: string) =>
+    logAlert('ingress_allowlist_add', {
+      time: new Date().toISOString(),
+      alertId,
+      alertState: state,
+      centreId,
+      address,
+    });
 
   if (typeof alertId === 'string') {
     const alert = guard.getAlert(alertId);
     if (!alert || alert.centreId !== centreId || !guard.confirmLegitimate(alertId)) {
       return NextResponse.json({ error: 'Alert not found or not open' }, { status: 404 });
     }
+    added(alertId, alert.address, 'CONFIRMED-LEGITIMATE');
     return NextResponse.json({ ok: true, state: 'CONFIRMED-LEGITIMATE' });
   }
   if (typeof address !== 'string' || address.length === 0 || address.length > 64) {
     return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
   }
-  guard.allowAddress(address);
+  guard.allowAddress(centreId, address);
+  added(undefined, address);
   return NextResponse.json({ ok: true });
 }

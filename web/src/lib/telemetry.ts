@@ -60,6 +60,7 @@ const DIAGNOSTIC_FIELDS = [
   'outcome',
   'networkClass',
   'sessionHash',
+  'time',
 ] as const;
 
 export type DiagnosticField = (typeof DIAGNOSTIC_FIELDS)[number];
@@ -174,7 +175,7 @@ export const _DIAGNOSTIC_FIELDS = DIAGNOSTIC_FIELDS;
  * channel and not the access log. Routing `channel: "alert"` lines to the
  * secops monitor and keeping them out of the diagnostic stream is a deploy concern.
  */
-const ALERT_FIELDS = ['alertId', 'alertType', 'alertState', 'centreId', 'address'] as const;
+const ALERT_FIELDS = ['alertId', 'alertType', 'alertState', 'centreId', 'address', 'time'] as const;
 const ALERT_FIELD_SET: ReadonlySet<string> = new Set(ALERT_FIELDS);
 
 /** Emit an alert event. Unknown fields are dropped. Never pass the code or any applicant data. */

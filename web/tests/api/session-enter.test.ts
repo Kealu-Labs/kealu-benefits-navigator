@@ -57,6 +57,14 @@ function enterReq(code: unknown, ip = '10.0.0.1', cookie?: string): Request {
   });
 }
 
+function staffReq(body: object): Request {
+  return new Request('http://localhost/api/staff/allow', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.9.9.9' },
+    body: JSON.stringify(body),
+  });
+}
+
 let logged: string[] = [];
 
 beforeEach(() => {
@@ -92,9 +100,41 @@ describe('POST /api/session/enter', () => {
     expect(sessionStore.get(id)?.entered).toBe(true);
   });
 
-  it('refuses a wrong code with 401 and does not mark the session entered', async () => {
+  it('refuses a wrong code with 401, leaves a planted session not entered and creates no session', async () => {
+    sessionStore.create('sess-x');
     const res = await enter(enterReq('WRONGCODE1', '10.0.0.1', 'sess-x'));
     expect(res.status).toBe(401);
+    expect(res.headers.get('Set-Cookie')).toBeNull();
+    expect(sessionStore.get('sess-x')?.entered).toBeFalsy();
+  });
+
+  it('issues a new session id on entry and drops the id sent with the request', async () => {
+    sessionStore.create('planted');
+    const res = await enter(enterReq(goodCode(), '10.0.0.1', 'planted'));
+    const id = res.headers.get('Set-Cookie')!.match(/session=([^;]+)/)![1];
+    expect(id).not.toBe('planted');
+    expect(sessionStore.get('planted')).toBeNull();
+    expect(sessionStore.get(id)?.entered).toBe(true);
+  });
+
+  it('spoofed X-Forwarded-For: a client-chosen first value does not get an allowlisted address in deny-default', async () => {
+    process.env.INGRESS_MODE = 'deny-default';
+    _resetIngressGuard();
+    await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: STAFF, address: '10.1.1.1' }));
+    // The trusted proxy appends the real address (203.0.113.9) last; the client wrote 10.1.1.1 first.
+    const spoof = await enter(enterReq(goodCode(), '10.1.1.1, 203.0.113.9'));
+    expect(spoof.status).toBe(401);
+    const real = await enter(enterReq(goodCode(), '203.0.113.5, 10.1.1.1'));
+    expect(real.status).toBe(200);
+  });
+
+  it('spoofed X-Forwarded-For: changing the first value does not avoid the off-allowlist alert', async () => {
+    await enter(enterReq(goodCode(), 'a, 203.0.113.9'));
+    logged = [];
+    await enter(enterReq(goodCode(), 'b, 203.0.113.9'));
+    expect(logged.map((l) => JSON.parse(l)).filter((l) => l.event === 'ingress_alert')).toHaveLength(0); // same real address, deduplicated
+    await enter(enterReq(goodCode(), 'c, 203.0.113.10'));
+    expect(logged.map((l) => JSON.parse(l)).filter((l) => l.event === 'ingress_alert')).toHaveLength(1);
   });
 
   it('rejects a malformed body with 400', async () => {
@@ -133,7 +173,7 @@ describe('POST /api/session/enter', () => {
     expect(access).toHaveLength(2);
     for (const line of access) {
       expect(Object.keys(line).sort()).toEqual(
-        ['channel', 'codeWindow', 'centreId', 'event', 'level', 'networkClass', 'outcome', 'route', 'sessionHash']
+        ['channel', 'codeWindow', 'centreId', 'event', 'level', 'networkClass', 'outcome', 'route', 'sessionHash', 'time']
           .filter((k) => k in line)
           .sort(),
       );
@@ -206,18 +246,35 @@ describe('gates', () => {
 });
 
 describe('POST /api/staff/allow', () => {
-  const staffReq = (body: object) =>
-    new Request('http://localhost/api/staff/allow', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '10.9.9.9' },
-      body: JSON.stringify(body),
-    });
-
   it('refuses a wrong staff secret and logs the use without the secret', async () => {
     const res = await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: 'nope', address: '203.0.113.9' }));
     expect(res.status).toBe(401);
     expect(logged.join('\n')).not.toContain('nope');
     expect(logged.map((l) => JSON.parse(l)).some((l) => l.event === 'ingress_staff_use')).toBe(true);
+  });
+
+  it('an unknown or huge centreId gets 400 and nothing is logged or alerted', async () => {
+    for (const centreId of ['NOPE', 'x'.repeat(100_000)]) {
+      logged = [];
+      const res = await staffAllow(staffReq({ centreId, staffSecret: 'whatever' }));
+      expect(res.status).toBe(400);
+      expect(logged).toEqual([]);
+    }
+  });
+
+  it('limits failed staff-secret tries per centre with 429', async () => {
+    for (let i = 0; i < 6; i++) {
+      expect((await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: 'bad' + i }))).status).toBe(401);
+    }
+    expect((await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: STAFF }))).status).toBe(429);
+  });
+
+  it('logs each allowlist addition on the alert channel with centre, address and time', async () => {
+    await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: STAFF, address: '203.0.113.9' }));
+    const line = logged.map((l) => JSON.parse(l)).find((l) => l.event === 'ingress_allowlist_add');
+    expect(line).toMatchObject({ channel: 'alert', centreId: 'AUSTIN_A', address: '203.0.113.9' });
+    expect(Number.isNaN(Date.parse(line.time))).toBe(false);
+    expect(logged.join('\n')).not.toContain(STAFF);
   });
 
   it('adds an address so the next entry from it raises no alert', async () => {

@@ -8,6 +8,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   IngressGuard,
   deriveCode,
+  callerAddress,
   loadIngressSettings,
   type IngressSettings,
 } from '@/lib/ingress';
@@ -26,6 +27,7 @@ function settings(over: Partial<IngressSettings> = {}): IngressSettings {
     perCodeCap: 60,
     offAllowlistFactor: 0.5,
     allowlistTtlS: 86_400,
+    trustedProxyHops: 1,
     centreSecrets: new Map([
       ['AUSTIN_A', SECRET_A],
       ['AUSTIN_B', SECRET_B],
@@ -54,6 +56,12 @@ describe('codes and rotation', () => {
     expect(g.attempt(deriveCode(SECRET_A, w - 2), '10.0.0.3').outcome).toBe('invalid');
     clock.advance(30_000);
     expect(g.attempt(deriveCode(SECRET_A, w - 3), '10.0.0.3').outcome).toBe('invalid');
+  });
+
+  it('matches independently computed known answers (HMAC-SHA256, base32, first 10 characters)', () => {
+    // Computed with Python hmac and base64.b32encode, not with this module.
+    expect(deriveCode(SECRET_A, 1000)).toBe('UFUTO2HRP2');
+    expect(deriveCode(SECRET_A, 3000000)).toBe('3SOD7I2NEM');
   });
 
   it('a code is 10 base32 characters and differs per centre', () => {
@@ -140,10 +148,10 @@ describe('off-allowlist valid code', () => {
   it('an allowlist entry expires after the configured time', () => {
     const clock = makeClock();
     const g = new IngressGuard(settings(), clock.now);
-    g.allowAddress('198.51.100.1');
-    expect(g.isAllowlisted('198.51.100.1')).toBe(true);
+    g.allowAddress('AUSTIN_A', '198.51.100.1');
+    expect(g.isAllowlisted('AUSTIN_A', '198.51.100.1')).toBe(true);
     clock.advance(86_400_000 + 1);
-    expect(g.isAllowlisted('198.51.100.1')).toBe(false);
+    expect(g.isAllowlisted('AUSTIN_A', '198.51.100.1')).toBe(false);
   });
 
   it('an alert is not closed by the passage of time', () => {
@@ -155,11 +163,77 @@ describe('off-allowlist valid code', () => {
   });
 });
 
+describe('allowlist is per centre', () => {
+  it('an address allowlisted for one centre still raises an alert on another centre\'s code', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings(), clock.now);
+    g.allowAddress('AUSTIN_A', '10.1.1.1');
+    const w = win(clock.now());
+    expect(g.attempt(deriveCode(SECRET_A, w), '10.1.1.1').alerts).toHaveLength(0);
+    const b = g.attempt(deriveCode(SECRET_B, w), '10.1.1.1');
+    expect(b.networkClass).toBe('other');
+    expect(b.alerts.map((a) => a.type)).toEqual(['off_allowlist_valid_code']);
+  });
+
+  it('in deny-default, an address allowlisted for centre A is denied on centre B', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings({ mode: 'deny-default' }), clock.now);
+    g.allowAddress('AUSTIN_A', '10.1.1.1');
+    expect(g.attempt(deriveCode(SECRET_B, win(clock.now())), '10.1.1.1').outcome).toBe('denied');
+  });
+
+  it('confirming an alert adds the address for that alert\'s centre only', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings(), clock.now);
+    const alert = g.attempt(deriveCode(SECRET_A, win(clock.now())), '203.0.113.9').alerts[0];
+    g.confirmLegitimate(alert.id);
+    expect(g.isAllowlisted('AUSTIN_A', '203.0.113.9')).toBe(true);
+    expect(g.isAllowlisted('AUSTIN_B', '203.0.113.9')).toBe(false);
+  });
+});
+
+describe('staff secret failures', () => {
+  it('limits failed tries per centre, and a wrong secret on one centre does not limit another', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(
+      settings({ staffSecrets: new Map([['AUSTIN_A', SECRET_A], ['AUSTIN_B', SECRET_B]]) }),
+      clock.now,
+    );
+    for (let i = 0; i < 6; i++) expect(g.checkStaffSecret('AUSTIN_A', 'bad' + i)).toBe('bad');
+    expect(g.checkStaffSecret('AUSTIN_A', SECRET_A)).toBe('limited');
+    expect(g.checkStaffSecret('AUSTIN_B', SECRET_B)).toBe('ok');
+    clock.advance(11_000);
+    expect(g.checkStaffSecret('AUSTIN_A', SECRET_A)).toBe('ok');
+  });
+
+  it('knows only configured staff centres', () => {
+    const g = new IngressGuard(settings({ staffSecrets: new Map([['AUSTIN_A', SECRET_A]]) }));
+    expect(g.isKnownStaffCentre('AUSTIN_A')).toBe(true);
+    expect(g.isKnownStaffCentre('x'.repeat(5000))).toBe(false);
+  });
+});
+
+describe('caller address', () => {
+  const req = (xff?: string) =>
+    new Request('http://localhost/', { headers: xff ? { 'x-forwarded-for': xff } : {} });
+
+  it('takes the value the trusted proxy appended, not the client-chosen first value', () => {
+    expect(callerAddress(req('10.1.1.1, 203.0.113.9'), 1)).toBe('203.0.113.9');
+    expect(callerAddress(req('10.1.1.1, 198.51.100.4, 203.0.113.9'), 2)).toBe('198.51.100.4');
+  });
+
+  it('ignores the header with 0 hops and returns unknown when it is missing or too short', () => {
+    expect(callerAddress(req('203.0.113.9'), 0)).toBe('unknown');
+    expect(callerAddress(req(), 1)).toBe('unknown');
+    expect(callerAddress(req('203.0.113.9'), 2)).toBe('unknown');
+  });
+});
+
 describe('per-code cap', () => {
   it('allows 60 new sessions per window from allowlisted addresses, then rate-limits and alerts', () => {
     const clock = makeClock();
     const g = new IngressGuard(settings(), clock.now);
-    g.allowAddress('10.1.1.1');
+    g.allowAddress('AUSTIN_A', '10.1.1.1');
     const code = deriveCode(SECRET_A, win(clock.now()));
     for (let i = 0; i < 60; i++) expect(g.attempt(code, '10.1.1.1').outcome).toBe('valid');
     const over = g.attempt(code, '10.1.1.1');
@@ -184,7 +258,7 @@ describe('deny-default mode', () => {
     const off = g.attempt(code, '203.0.113.9');
     expect(off.outcome).toBe('denied');
     expect(off.alerts.map((a) => a.type)).toEqual(['off_allowlist_valid_code']);
-    g.allowAddress('203.0.113.9');
+    g.allowAddress('AUSTIN_A', '203.0.113.9');
     expect(g.attempt(code, '203.0.113.9').outcome).toBe('valid');
   });
 
@@ -236,6 +310,18 @@ describe('settings', () => {
     });
     expect([...s.centreSecrets.keys()]).toEqual(['AUSTIN_A']);
     expect([...s.staffSecrets.keys()]).toEqual(['AUSTIN_A']);
+  });
+
+  it('refuses values outside a sane range', () => {
+    for (const bad of [
+      { FAIL_VELOCITY_LIMIT: '100000' },
+      { ROTATION_WINDOW_S: '1' },
+      { OFF_ALLOWLIST_FACTOR: '5' },
+      { PER_CODE_CAP: '0' },
+      { TRUSTED_PROXY_HOPS: '-1' },
+    ]) {
+      expect(() => loadIngressSettings(bad)).toThrow(/must be a number from/);
+    }
   });
 
   it('rejects an unknown mode', () => {

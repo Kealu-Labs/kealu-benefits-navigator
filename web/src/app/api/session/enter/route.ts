@@ -7,7 +7,8 @@
  * POST /api/session/enter
  *
  * Body: { code: string }. The code travels in the body only, never in a URL or
- * header, and is never logged. On a valid code the session is marked entered.
+ * header, and is never logged. On a valid code a new entered session is created and its
+ * cookie issued; a refused try creates no session.
  *
  * Returns 200 { ok: true }, 401 { error } for an invalid or denied code,
  * 429 { error, retryAfterS } with Retry-After when rate-limited,
@@ -49,31 +50,27 @@ export async function POST(req: Request): Promise<Response> {
     return NextResponse.json({ error: 'Entry unavailable' }, { status: 500 });
   }
 
-  const cookieStore = await cookies();
   const rawCookie = req.headers.get('cookie') ?? '';
   const match = rawCookie.match(/(?:^|;\s*)session=([^;]+)/);
-  const cookieValue = match?.[1] ?? cookieStore.get(COOKIE_NAME)?.value;
-  let session = cookieValue ? sessionStore.get(cookieValue) : null;
-  let newSessionId: string | undefined;
-  if (!session) {
-    newSessionId = randomUUID();
-    session = sessionStore.create(newSessionId);
-  }
+  const cookieStore = await cookies();
+  const oldId = match?.[1] ?? cookieStore.get(COOKIE_NAME)?.value;
 
-  const address = callerAddress(req);
+  const address = callerAddress(req, guard.settings.trustedProxyHops);
   const result = guard.attempt(code, address);
 
-  // The access line: no code, no address, no applicant data.
+  // The access line: no code, no address, no applicant data. A refused try makes no session.
   logDiagnostic('ingress_attempt', {
+    time: new Date().toISOString(),
     route: '/api/session/enter',
     centreId: result.centreId,
     codeWindow: result.codeWindow,
     outcome: result.outcome,
     networkClass: result.networkClass,
-    sessionHash: createHash('sha256').update(session.sessionId).digest('hex'),
+    sessionHash: oldId ? createHash('sha256').update(oldId).digest('hex') : undefined,
   });
   for (const a of result.alerts) {
     logAlert('ingress_alert', {
+      time: new Date(a.raisedAt).toISOString(),
       alertId: a.id,
       alertType: a.type,
       alertState: a.state,
@@ -94,13 +91,16 @@ export async function POST(req: Request): Promise<Response> {
     return NextResponse.json({ error: 'Code not accepted' }, { status: 401 });
   }
 
-  sessionStore.update(session.sessionId, { entered: true, centreId: result.centreId });
+  // Entry always issues a new session id; any earlier id is dropped, so a cookie planted
+  // before entry cannot be used after it.
+  if (oldId) sessionStore.delete(oldId);
+  const newSessionId = randomUUID();
+  sessionStore.create(newSessionId);
+  sessionStore.update(newSessionId, { entered: true, centreId: result.centreId });
   const res = NextResponse.json({ ok: true });
-  if (newSessionId) {
-    res.headers.set(
-      'Set-Cookie',
-      `${COOKIE_NAME}=${newSessionId}; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE_SEC}; Path=/`,
-    );
-  }
+  res.headers.set(
+    'Set-Cookie',
+    `${COOKIE_NAME}=${newSessionId}; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE_SEC}; Path=/`,
+  );
   return res;
 }
