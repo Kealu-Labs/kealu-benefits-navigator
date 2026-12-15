@@ -65,6 +65,10 @@ export interface IngressAlert {
   /** Kept with the alert for the owner to judge; never in the access log. */
   address: string;
   raisedAt: number;
+  /** On an alerts_capped summary: the alert type whose cap was reached. */
+  capType?: AlertType;
+  /** On an alerts_capped summary: how many alerts of that type were not stored this hour. */
+  suppressed?: number;
 }
 
 export interface EntryResult {
@@ -210,7 +214,9 @@ export class IngressGuard {
   private readonly _alertedAt = new Map<string, number>();
   private readonly _capAlerted = new Set<string>();
   private readonly _alerts = new Map<string, IngressAlert>();
+  /** Stored alerts per centre and alert type, so a flood of one type cannot suppress another. */
   private readonly _alertCounts = new Map<string, number>();
+  private readonly _summaries = new Map<string, IngressAlert>();
 
   constructor(
     readonly settings: IngressSettings,
@@ -287,19 +293,40 @@ export class IngressGuard {
   private _raise(type: AlertType, centreId: string, address: string, dedupeKey: string, now: number): IngressAlert | null {
     // A dedupe entry older than 24 h can no longer suppress anything, so drop it.
     for (const [k, t] of this._alertedAt) {
-      if (now - t >= 86_400_000) this._alertedAt.delete(k);
+      if (now - t >= 86_400_000) {
+        this._alertedAt.delete(k);
+        this._summaries.delete(k);
+      }
     }
     const last = this._alertedAt.get(dedupeKey);
     if (last !== undefined && now - last < 86_400_000) return null;
     this._alertedAt.set(dedupeKey, now);
 
-    const stored = this._alertCounts.get(centreId) ?? 0;
+    const countKey = `${centreId}|${type}`;
+    const stored = this._alertCounts.get(countKey) ?? 0;
     if (stored >= this.settings.alertCapPerCentre) {
-      // Past the cap nothing more is stored. One summary alert per centre per hour says so.
-      const summaryKey = `capped|${centreId}|${Math.floor(now / 3_600_000)}`;
-      if (this._alertedAt.has(summaryKey)) return null;
+      // Past the cap for this centre and type nothing more of that type is stored. One stored
+      // summary alert per centre, type and hour stands for the rest and counts them.
+      const summaryKey = `capped|${centreId}|${type}|${Math.floor(now / 3_600_000)}`;
+      const existing = this._summaries.get(summaryKey);
+      if (existing) {
+        existing.suppressed = (existing.suppressed ?? 0) + 1;
+        return null;
+      }
+      const summary: IngressAlert = {
+        id: randomUUID(),
+        type: 'alerts_capped',
+        state: 'OPEN',
+        centreId,
+        address: UNKNOWN_ADDRESS,
+        raisedAt: now,
+        capType: type,
+        suppressed: 1,
+      };
       this._alertedAt.set(summaryKey, now);
-      return { id: randomUUID(), type: 'alerts_capped', state: 'OPEN', centreId, address: UNKNOWN_ADDRESS, raisedAt: now };
+      this._summaries.set(summaryKey, summary);
+      this._alerts.set(summary.id, summary);
+      return summary;
     }
     const alert: IngressAlert = {
       id: randomUUID(),
@@ -311,13 +338,19 @@ export class IngressGuard {
     };
     // An alert never closes by timeout, so it is never evicted here.
     this._alerts.set(alert.id, alert);
-    this._alertCounts.set(centreId, stored + 1);
+    this._alertCounts.set(countKey, stored + 1);
     return alert;
   }
 
-  /** Raise an alert for staff page use. Not deduplicated beyond 24 h per centre and address. */
-  raiseStaffAlert(centreId: string, address: string): IngressAlert | null {
-    return this._raise('staff_page_use', centreId, address, `staff|${centreId}|${address}`, this._clock());
+  /**
+   * Raise an alert for staff page use. A failed try (`ok` false) stores at most one alert per
+   * centre per hour, whatever the source address, so a caller who knows only a centre id cannot
+   * fill the store. A successful try is deduplicated per centre and address for 24 h.
+   */
+  raiseStaffAlert(centreId: string, address: string, ok: boolean): IngressAlert | null {
+    const now = this._clock();
+    const key = ok ? `staff|${centreId}|${address}` : `staffbad|${centreId}|${Math.floor(now / 3_600_000)}`;
+    return this._raise('staff_page_use', centreId, address, key, now);
   }
 
   getAlert(id: string): IngressAlert | undefined {

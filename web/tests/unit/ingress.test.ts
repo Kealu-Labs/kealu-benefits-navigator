@@ -239,10 +239,52 @@ describe('alert store bounds', () => {
     expect(raised.filter((a) => a.type === 'off_allowlist_valid_code')).toHaveLength(10);
     const summary = raised.filter((a) => a.type === 'alerts_capped');
     expect(summary).toHaveLength(1);
-    expect(g.getAlert(summary[0].id)).toBeUndefined();
+    expect(g.getAlert(summary[0].id)?.state).toBe('OPEN'); // stored, so it has a state path
+    expect(summary[0].capType).toBe('off_allowlist_valid_code');
+    // 25 tries: 10 stored, 15 not stored, all counted on the summary
+    expect(g.getAlert(summary[0].id)?.suppressed).toBe(15);
     clock.advance(3_600_000);
     const later = g.attempt(deriveCode(SECRET_A, win(clock.now())), '203.0.113.200').alerts;
     expect(later.map((a) => a.type)).toEqual(['alerts_capped']);
+  });
+
+  it('a flood of staff alerts from many addresses cannot hide off-allowlist alerts for the same centre', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(
+      settings({ mode: 'deny-default', alertCapPerCentre: 10, staffSecrets: new Map([['AUSTIN_A', SECRET_A]]) }),
+      clock.now,
+    );
+    // Unauthenticated callers know the centre id and use many addresses with a wrong secret.
+    let storedStaff = 0;
+    for (let i = 0; i < 500; i++) {
+      const a = g.raiseStaffAlert('AUSTIN_A', `2001:db8::${i}`, false);
+      if (a?.type === 'staff_page_use') storedStaff++;
+    }
+    expect(storedStaff).toBe(1); // one stored failed-staff alert per centre per hour
+    const code = deriveCode(SECRET_A, win(clock.now()));
+    const alerts = g.attempt(code, '203.0.113.9').alerts;
+    expect(alerts.map((a) => a.type)).toEqual(['off_allowlist_valid_code']);
+  });
+
+  it('even past the staff cap, other alert types are still stored', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(
+      settings({ mode: 'deny-default', alertCapPerCentre: 10, staffSecrets: new Map([['AUSTIN_A', SECRET_A]]) }),
+      clock.now,
+    );
+    // Successful staff use from distinct addresses can fill the staff cap (staff hold the secret).
+    for (let i = 0; i < 30; i++) g.raiseStaffAlert('AUSTIN_A', `10.0.0.${i}`, true);
+    const code = deriveCode(SECRET_A, win(clock.now()));
+    expect(g.attempt(code, '203.0.113.9').alerts.map((a) => a.type)).toEqual(['off_allowlist_valid_code']);
+  });
+
+  it('failed staff use stores a new alert in the next hour', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings(), clock.now);
+    expect(g.raiseStaffAlert('AUSTIN_A', '1.1.1.1', false)).not.toBeNull();
+    expect(g.raiseStaffAlert('AUSTIN_A', '2.2.2.2', false)).toBeNull();
+    clock.advance(3_600_000);
+    expect(g.raiseStaffAlert('AUSTIN_A', '3.3.3.3', false)).not.toBeNull();
   });
 
   it('drops dedupe entries after 24 hours so the map does not grow without bound', () => {
