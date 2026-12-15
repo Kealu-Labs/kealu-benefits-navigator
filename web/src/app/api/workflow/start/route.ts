@@ -53,7 +53,12 @@ export async function POST(req: Request): Promise<Response> {
   // Resolve session: use the Next.js cookie helper as the primary source; fall back to a
   // fresh UUID when no session cookie exists (first visit or cookie expired).
   const sessionId = cookieStore.get(COOKIE_NAME)?.value ?? randomUUID();
-  const session = sessionStore.get(sessionId) ?? sessionStore.create(sessionId);
+  const session = sessionStore.get(sessionId);
+
+  // Pilot ingress gate: a session that has not entered with a valid code is refused.
+  if (!session?.entered) {
+    return NextResponse.json({ error: 'Entry required' }, { status: 403 });
+  }
 
   // Check for existing run (idempotency)
   const existingRunId = getRunIdForSession(sessionId);

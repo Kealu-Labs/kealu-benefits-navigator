@@ -5,7 +5,7 @@
 
 import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
-import { sessionStore, SESSION_TTL_MS } from '@/lib/session-store';
+import { sessionStore } from '@/lib/session-store';
 import {
   parseUserMessage,
   isTier1Complete,
@@ -18,10 +18,8 @@ import {
   TOTAL_STEPS,
 } from '@/lib/intake-flow';
 import type { Session } from '@/types/session';
-import { randomUUID } from 'crypto';
 
 const COOKIE_NAME = 'session';
-const COOKIE_MAX_AGE_SEC = SESSION_TTL_MS / 1000;
 
 /** Resolve the session id from the request cookie (raw header or cookie store). */
 async function resolveCookieValue(req: Request): Promise<string | undefined> {
@@ -76,6 +74,10 @@ export async function GET(req: Request): Promise<Response> {
   const cookieValue = await resolveCookieValue(req);
   const session = cookieValue ? sessionStore.get(cookieValue) : null;
 
+  if (session && !session.entered) {
+    return NextResponse.json({ error: 'Entry required' }, { status: 403 });
+  }
+
   if (!session) {
     return NextResponse.json({ answers: [], next: null, step: null });
   }
@@ -115,21 +117,13 @@ export async function GET(req: Request): Promise<Response> {
  * questions, a `step` counter. PII vars are never returned to other sessions.
  */
 export async function POST(req: Request): Promise<Response> {
-  const cookieStore = await cookies();
   const cookieValue = await resolveCookieValue(req);
 
   let session = cookieValue ? sessionStore.get(cookieValue) : null;
-  let newSessionId: string | undefined;
 
-  if (!session) {
-    newSessionId = randomUUID();
-    session = sessionStore.create(newSessionId);
-    cookieStore.set(COOKIE_NAME, newSessionId, {
-      httpOnly: true,
-      sameSite: 'strict',
-      maxAge: COOKIE_MAX_AGE_SEC,
-      path: '/',
-    });
+  // Pilot ingress gate: a session that has not entered with a valid code is refused.
+  if (!session?.entered) {
+    return NextResponse.json({ error: 'Entry required' }, { status: 403 });
   }
 
   const sessionId = session.sessionId;
@@ -171,7 +165,7 @@ export async function POST(req: Request): Promise<Response> {
     session = sessionStore.get(sessionId)!;
 
     // Edit is an explicit "review my data" action — return the refreshed snapshot.
-    return withCookie(NextResponse.json(serialize(session, true)), newSessionId);
+    return NextResponse.json(serialize(session, true));
   }
 
   // ── Message mode ──────────────────────────────────────────────────────────
@@ -227,16 +221,5 @@ export async function POST(req: Request): Promise<Response> {
   }
 
   // Conversational flow — no PII echoed (answers fetched separately via GET).
-  return withCookie(NextResponse.json(serialize(session, false)), newSessionId);
-}
-
-/** Attach the Set-Cookie header for a freshly-created session. */
-function withCookie(res: NextResponse, newSessionId?: string): NextResponse {
-  if (newSessionId) {
-    res.headers.set(
-      'Set-Cookie',
-      `${COOKIE_NAME}=${newSessionId}; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE_SEC}; Path=/`,
-    );
-  }
-  return res;
+  return NextResponse.json(serialize(session, false));
 }

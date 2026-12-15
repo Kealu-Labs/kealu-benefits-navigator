@@ -1,0 +1,348 @@
+//
+// Copyright 2026 Kealu Inc. All rights reserved.
+// Licensed under the Kealu Vector License v1.0 — PATENT PENDING
+//
+
+/**
+ * Pilot ingress (Fort Knox control C34).
+ *
+ * Design: kealu-security detection/c34-pilot-ingress-design.md.
+ *
+ * A per-centre code is the first 10 base32 characters of
+ * HMAC-SHA256(centre secret, window number). Nothing about a code is stored.
+ * All limits and the rotation window come from settings, not constants.
+ * Counters live in memory and reset on restart; the app must run as one instance.
+ *
+ * Nothing in this module logs. Callers log through telemetry.ts and must never
+ * pass the code or the raw address to the diagnostic channel.
+ */
+
+import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
+
+export type IngressMode = 'code' | 'deny-default';
+
+export type EntryOutcome = 'valid' | 'invalid' | 'rate-limited' | 'denied';
+
+export type AlertType =
+  | 'off_allowlist_valid_code'
+  | 'failure_velocity'
+  | 'per_code_cap'
+  | 'staff_page_use'
+  | 'rotation_failure';
+
+export type AlertState = 'OPEN' | 'CONFIRMED-LEGITIMATE' | 'SUSPECT' | 'NO-ACTION';
+
+export interface IngressSettings {
+  mode: IngressMode;
+  rotationWindowS: number;
+  failVelocityLimit: number;
+  failVelocityWindowS: number;
+  failWaitS: number;
+  perCodeCap: number;
+  /** Multiplier applied to the per-code cap for an address not on the allowlist. */
+  offAllowlistFactor: number;
+  allowlistTtlS: number;
+  /** centre id -> secret */
+  centreSecrets: ReadonlyMap<string, string>;
+  /** centre id -> staff secret */
+  staffSecrets: ReadonlyMap<string, string>;
+}
+
+export interface IngressAlert {
+  id: string;
+  type: AlertType;
+  state: AlertState;
+  centreId: string;
+  /** Kept with the alert for the owner to judge; never in the access log. */
+  address: string;
+  raisedAt: number;
+}
+
+export interface EntryResult {
+  outcome: EntryOutcome;
+  /** Present when the code matched a centre (valid or denied). */
+  centreId?: string;
+  /** Window number of the matching code. */
+  codeWindow?: number;
+  /** 'allowlisted' or 'other' — never the address. */
+  networkClass: 'allowlisted' | 'other';
+  retryAfterS?: number;
+  alerts: IngressAlert[];
+}
+
+const CENTRE_ID_RE = /^[A-Z0-9_]{1,32}$/;
+const MIN_SECRET_BYTES = 32;
+const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function intSetting(env: Record<string, string | undefined>, name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`ingress: setting ${name} must be a positive number`);
+  }
+  return n;
+}
+
+/**
+ * Read settings from the environment. Throws, so the caller fails closed, when
+ * a secret is under 32 bytes, or when `code` mode has no centre secret.
+ * The error message names settings, never values.
+ */
+export function loadIngressSettings(env: Record<string, string | undefined> = process.env): IngressSettings {
+  const rawMode = env.INGRESS_MODE ?? 'deny-default';
+  if (rawMode !== 'code' && rawMode !== 'deny-default') {
+    throw new Error('ingress: INGRESS_MODE must be "code" or "deny-default"');
+  }
+
+  const centreSecrets = new Map<string, string>();
+  const staffSecrets = new Map<string, string>();
+  for (const [name, value] of Object.entries(env)) {
+    const m = /^(INGRESS|STAFF)_SECRET_(.+)$/.exec(name);
+    if (!m || value === undefined) continue;
+    const id = m[2];
+    if (!CENTRE_ID_RE.test(id)) {
+      throw new Error(`ingress: ${name} has a centre id that is not [A-Z0-9_]{1,32}`);
+    }
+    if (Buffer.byteLength(value, 'utf8') < MIN_SECRET_BYTES) {
+      throw new Error(`ingress: ${name} is under ${MIN_SECRET_BYTES} bytes`);
+    }
+    (m[1] === 'INGRESS' ? centreSecrets : staffSecrets).set(id, value);
+  }
+
+  if (rawMode === 'code' && centreSecrets.size === 0) {
+    throw new Error('ingress: INGRESS_MODE=code needs at least one INGRESS_SECRET_<CENTRE_ID>');
+  }
+
+  return {
+    mode: rawMode,
+    rotationWindowS: intSetting(env, 'ROTATION_WINDOW_S', 600),
+    failVelocityLimit: intSetting(env, 'FAIL_VELOCITY_LIMIT', 5),
+    failVelocityWindowS: intSetting(env, 'FAIL_VELOCITY_WINDOW_S', 60),
+    failWaitS: intSetting(env, 'FAIL_WAIT_S', 10),
+    perCodeCap: intSetting(env, 'PER_CODE_CAP', 60),
+    offAllowlistFactor: intSetting(env, 'OFF_ALLOWLIST_FACTOR', 0.5),
+    allowlistTtlS: intSetting(env, 'ALLOWLIST_TTL_S', 86_400),
+    centreSecrets,
+    staffSecrets,
+  };
+}
+
+function base32(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32[(value << (5 - bits)) & 31];
+  return out;
+}
+
+/** First 10 base32 characters (50 bits) of HMAC-SHA256(secret, window). */
+export function deriveCode(secret: string, windowNumber: number): string {
+  return base32(createHmac('sha256', secret).update(String(windowNumber)).digest()).slice(0, 10);
+}
+
+/** Normalise what an applicant typed: uppercase, drop spaces and dashes. */
+export function normaliseCode(raw: string): string {
+  return raw.toUpperCase().replace(/[\s-]/g, '');
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+export class IngressGuard {
+  private readonly _failures: number[] = [];
+  private _nextAllowedAt = 0;
+  private readonly _allowlist = new Map<string, number>();
+  private readonly _codeCounts = new Map<string, number>();
+  private readonly _alertedAt = new Map<string, number>();
+  private readonly _capAlerted = new Set<string>();
+  private readonly _alerts = new Map<string, IngressAlert>();
+
+  constructor(
+    readonly settings: IngressSettings,
+    private readonly _clock: () => number = Date.now,
+  ) {}
+
+  private _windowNumber(nowMs: number): number {
+    return Math.floor(nowMs / 1000 / this.settings.rotationWindowS);
+  }
+
+  isAllowlisted(address: string): boolean {
+    const exp = this._allowlist.get(address);
+    if (exp === undefined) return false;
+    if (this._clock() >= exp) {
+      this._allowlist.delete(address);
+      return false;
+    }
+    return true;
+  }
+
+  /** Add an address with the allowlist expiry. */
+  allowAddress(address: string): void {
+    this._allowlist.set(address, this._clock() + this.settings.allowlistTtlS * 1000);
+  }
+
+  /**
+   * Match a code against every centre and the current and previous window.
+   * Does not stop at the first match, so timing does not reveal which centre or window.
+   */
+  private _match(code: string): { centreId: string; window: number } | null {
+    const current = this._windowNumber(this._clock());
+    let found: { centreId: string; window: number } | null = null;
+    for (const [centreId, secret] of this.settings.centreSecrets) {
+      for (const w of [current, current - 1]) {
+        if (safeEqual(code, deriveCode(secret, w)) && found === null) {
+          found = { centreId, window: w };
+        }
+      }
+    }
+    return found;
+  }
+
+  private _pruneFailures(now: number): void {
+    const cutoff = now - this.settings.failVelocityWindowS * 1000;
+    while (this._failures.length > 0 && this._failures[0] <= cutoff) this._failures.shift();
+  }
+
+  private _raise(type: AlertType, centreId: string, address: string, dedupeKey: string, now: number): IngressAlert | null {
+    const last = this._alertedAt.get(dedupeKey);
+    if (last !== undefined && now - last < 86_400_000) return null;
+    this._alertedAt.set(dedupeKey, now);
+    const alert: IngressAlert = {
+      id: randomUUID(),
+      type,
+      state: 'OPEN',
+      centreId,
+      address,
+      raisedAt: now,
+    };
+    // An alert never closes by timeout, so it is never evicted here.
+    this._alerts.set(alert.id, alert);
+    return alert;
+  }
+
+  /** Raise an alert for staff page use. Not deduplicated beyond 24 h per centre and address. */
+  raiseStaffAlert(centreId: string, address: string): IngressAlert | null {
+    return this._raise('staff_page_use', centreId, address, `staff|${centreId}|${address}`, this._clock());
+  }
+
+  getAlert(id: string): IngressAlert | undefined {
+    return this._alerts.get(id);
+  }
+
+  /** CONFIRMED-LEGITIMATE closes the alert and adds its address with the allowlist expiry. */
+  confirmLegitimate(id: string): IngressAlert | null {
+    const alert = this._alerts.get(id);
+    if (!alert || alert.state !== 'OPEN') return null;
+    alert.state = 'CONFIRMED-LEGITIMATE';
+    this.allowAddress(alert.address);
+    return alert;
+  }
+
+  /** Verify the staff secret for a centre in constant time. */
+  checkStaffSecret(centreId: string, presented: string): boolean {
+    const secret = this.settings.staffSecrets.get(centreId);
+    const ok = safeEqual(presented, secret ?? '');
+    return secret !== undefined && ok;
+  }
+
+  /** Make one entry attempt. `address` is held in memory for the allowlist and alert only. */
+  attempt(rawCode: string, address: string): EntryResult {
+    const now = this._clock();
+    const s = this.settings;
+    const allowlisted = this.isAllowlisted(address);
+    const networkClass = allowlisted ? 'allowlisted' : 'other';
+    const alerts: IngressAlert[] = [];
+
+    // One bucket for all callers. A try during the wait is refused, not queued.
+    if (now < this._nextAllowedAt) {
+      return {
+        outcome: 'rate-limited',
+        networkClass,
+        retryAfterS: Math.max(1, Math.ceil((this._nextAllowedAt - now) / 1000)),
+        alerts,
+      };
+    }
+
+    const match = this._match(normaliseCode(rawCode));
+    let result: EntryResult;
+
+    if (!match) {
+      this._failures.push(now);
+      result = { outcome: 'invalid', networkClass, alerts };
+    } else {
+      const { centreId, window } = match;
+      const base = { centreId, codeWindow: window, networkClass, alerts } as const;
+
+      if (s.mode === 'deny-default' && !allowlisted) {
+        const a = this._raise('off_allowlist_valid_code', centreId, address, `off|${centreId}|${address}`, now);
+        if (a) alerts.push(a);
+        result = { ...base, outcome: 'denied' };
+      } else {
+        const cap = Math.max(1, Math.floor(s.perCodeCap * (allowlisted ? 1 : s.offAllowlistFactor)));
+        const countKey = `${centreId}|${window}`;
+        const count = this._codeCounts.get(countKey) ?? 0;
+        // Counts for windows older than the previous one can never be read again.
+        for (const k of this._codeCounts.keys()) {
+          if (Number(k.split('|')[1]) < this._windowNumber(now) - 1) this._codeCounts.delete(k);
+        }
+        if (count >= cap) {
+          if (!this._capAlerted.has(countKey)) {
+            this._capAlerted.add(countKey);
+            const a = this._raise('per_code_cap', centreId, address, `cap|${countKey}`, now);
+            if (a) alerts.push(a);
+          }
+          result = { ...base, outcome: 'rate-limited', retryAfterS: s.rotationWindowS };
+        } else {
+          this._codeCounts.set(countKey, count + 1);
+          if (!allowlisted) {
+            const a = this._raise('off_allowlist_valid_code', centreId, address, `off|${centreId}|${address}`, now);
+            if (a) alerts.push(a);
+          }
+          result = { ...base, outcome: 'valid' };
+        }
+      }
+    }
+
+    // While the failure rate is over the limit, every processed try starts a wait.
+    this._pruneFailures(now);
+    if (this._failures.length > s.failVelocityLimit) {
+      this._nextAllowedAt = now + s.failWaitS * 1000;
+      // One velocity alert per hour; the address is the latest caller, not a claim about the source.
+      const a = this._raise('failure_velocity', 'ALL', address, `vel|${Math.floor(now / 3_600_000)}`, now);
+      if (a) alerts.push(a);
+    }
+    return result;
+  }
+}
+
+const g = globalThis as unknown as { ingressGuard?: IngressGuard };
+
+/** The process-wide guard. Throws, so the route fails closed, when settings are invalid. */
+export function getIngressGuard(): IngressGuard {
+  if (!g.ingressGuard) g.ingressGuard = new IngressGuard(loadIngressSettings());
+  return g.ingressGuard;
+}
+
+/** Tests only. */
+export function _resetIngressGuard(): void {
+  delete g.ingressGuard;
+}
+
+/** Best-effort caller address from the proxy header. Never logged. */
+export function callerAddress(req: Request): string {
+  const xff = req.headers.get('x-forwarded-for');
+  const first = xff?.split(',')[0]?.trim();
+  return first && first.length <= 64 ? first : 'unknown';
+}

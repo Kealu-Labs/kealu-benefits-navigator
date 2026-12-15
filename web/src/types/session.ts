@@ -134,6 +134,10 @@ export interface Session {
    * the current tier are answered.
    */
   currentTier: number;
+  /** True once the session has entered with a valid per-centre code (pilot ingress). */
+  entered?: boolean;
+  /** Centre whose code admitted this session. */
+  centreId?: string;
   /** True when the user clicked "Skip remaining questions" or sent "skip". */
   skipIntake: boolean;
   /**
