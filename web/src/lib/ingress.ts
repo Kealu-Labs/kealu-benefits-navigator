@@ -205,8 +205,15 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 export class IngressGuard {
-  private readonly _failures: number[] = [];
-  private _nextAllowedAt = 0;
+  /**
+   * Two throttle buckets: one for addresses on the allowlist for any centre and one for every
+   * other address. Neither is keyed on a single address. A flood from outside the allowlist
+   * slows only callers outside it.
+   */
+  private readonly _buckets: Record<'on' | 'off', { failures: number[]; nextAllowedAt: number }> = {
+    on: { failures: [], nextAllowedAt: 0 },
+    off: { failures: [], nextAllowedAt: 0 },
+  };
   /** Keyed by centre and address, so one centre's staff cannot allowlist an address for another. */
   private readonly _allowlist = new Map<string, number>();
   private readonly _staffFailures = new Map<string, number[]>();
@@ -285,9 +292,19 @@ export class IngressGuard {
     return out;
   }
 
-  private _pruneFailures(now: number): void {
+  private _pruneFailures(bucket: { failures: number[] }, now: number): void {
     const cutoff = now - this.settings.failVelocityWindowS * 1000;
-    while (this._failures.length > 0 && this._failures[0] <= cutoff) this._failures.shift();
+    while (bucket.failures.length > 0 && bucket.failures[0] <= cutoff) bucket.failures.shift();
+  }
+
+  /** True when the address is on the allowlist for any centre. */
+  private _allowlistedAnywhere(address: string, now: number): boolean {
+    if (address === UNKNOWN_ADDRESS) return false;
+    const suffix = `|${address}`;
+    for (const [key, exp] of this._allowlist) {
+      if (key.endsWith(suffix) && now < exp) return true;
+    }
+    return false;
   }
 
   private _raise(type: AlertType, centreId: string, address: string, dedupeKey: string, now: number): IngressAlert | null {
@@ -373,25 +390,34 @@ export class IngressGuard {
   }
 
   /**
-   * Verify the staff secret for a centre in constant time. Failures are limited per
-   * centre with the same limit and wait as entry: 'limited' means the try was refused unread.
+   * Verify the staff secret for a centre in constant time. Failed tries are limited per centre
+   * and caller address with the entry limit and wait, and never lock the whole centre, so an
+   * outside caller cannot keep a centre's staff out. 'limited' means the try was refused unread.
    */
-  checkStaffSecret(centreId: string, presented: string): 'ok' | 'bad' | 'limited' {
+  checkStaffSecret(centreId: string, presented: string, callerAddress: string): 'ok' | 'bad' | 'limited' {
     const secret = this.settings.staffSecrets.get(centreId);
     if (secret === undefined) return 'bad';
     const now = this._clock();
     const cutoff = now - this.settings.failVelocityWindowS * 1000;
-    const fails = (this._staffFailures.get(centreId) ?? []).filter((t) => t > cutoff);
+    // Forget callers whose failures have all aged out, so the map stays bounded.
+    if (this._staffFailures.size > 1000) {
+      for (const [k, v] of this._staffFailures) {
+        if (v.every((t) => t <= cutoff)) this._staffFailures.delete(k);
+      }
+    }
+    const key = `${centreId}|${callerAddress}`;
+    const fails = (this._staffFailures.get(key) ?? []).filter((t) => t > cutoff);
     if (fails.length > this.settings.failVelocityLimit) {
       const last = fails[fails.length - 1];
       if (now - last < this.settings.failWaitS * 1000) {
-        this._staffFailures.set(centreId, fails);
+        this._staffFailures.set(key, fails);
         return 'limited';
       }
     }
     const ok = safeEqual(presented, secret);
     if (!ok) fails.push(now);
-    this._staffFailures.set(centreId, fails);
+    if (fails.length > 0) this._staffFailures.set(key, fails);
+    else this._staffFailures.delete(key);
     return ok ? 'ok' : 'bad';
   }
 
@@ -401,12 +427,14 @@ export class IngressGuard {
     const s = this.settings;
     const alerts: IngressAlert[] = this._checkRotation(address, now);
 
-    // One bucket for all callers. A try during the wait is refused, not queued.
-    if (now < this._nextAllowedAt) {
+    // Two buckets, on and off the allowlist. A try during the wait is refused, not queued.
+    const bucketName = this._allowlistedAnywhere(address, now) ? 'on' : 'off';
+    const bucket = this._buckets[bucketName];
+    if (now < bucket.nextAllowedAt) {
       return {
         outcome: 'rate-limited',
-        networkClass: 'other',
-        retryAfterS: Math.max(1, Math.ceil((this._nextAllowedAt - now) / 1000)),
+        networkClass: bucketName === 'on' ? 'allowlisted' : 'other',
+        retryAfterS: Math.max(1, Math.ceil((bucket.nextAllowedAt - now) / 1000)),
         alerts,
       };
     }
@@ -418,7 +446,7 @@ export class IngressGuard {
     let result: EntryResult;
 
     if (!match) {
-      this._failures.push(now);
+      bucket.failures.push(now);
       result = { outcome: 'invalid', networkClass, alerts };
     } else {
       const { centreId, window } = match;
@@ -455,11 +483,11 @@ export class IngressGuard {
     }
 
     // While the failure rate is over the limit, every processed try starts a wait.
-    this._pruneFailures(now);
-    if (this._failures.length > s.failVelocityLimit) {
-      this._nextAllowedAt = now + s.failWaitS * 1000;
-      // One velocity alert per hour; the address is the latest caller, not a claim about the source.
-      const a = this._raise('failure_velocity', 'ALL', address, `vel|${Math.floor(now / 3_600_000)}`, now);
+    this._pruneFailures(bucket, now);
+    if (bucket.failures.length > s.failVelocityLimit) {
+      bucket.nextAllowedAt = now + s.failWaitS * 1000;
+      // One velocity alert per bucket per hour; the address is the latest caller, not a claim about the source.
+      const a = this._raise('failure_velocity', 'ALL', address, `vel|${bucketName}|${Math.floor(now / 3_600_000)}`, now);
       if (a) alerts.push(a);
     }
     return result;
