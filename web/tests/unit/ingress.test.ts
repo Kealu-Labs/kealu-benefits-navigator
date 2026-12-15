@@ -289,6 +289,20 @@ describe('alert store bounds', () => {
     expect(later.map((a) => a.type)).toEqual(['alerts_capped']);
   });
 
+  it('hands back a cap summary with its final count once its hour closes, and drops it', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings({ mode: 'deny-default', alertCapPerCentre: 10 }), clock.now);
+    const code = deriveCode(SECRET_A, win(clock.now()));
+    for (let i = 0; i < 25; i++) g.attempt(code, `203.0.113.${i}`);
+    expect(g.takeClosedSummaries()).toHaveLength(0); // hour still open
+    clock.advance(3_600_000);
+    const closed = g.takeClosedSummaries();
+    expect(closed).toHaveLength(1);
+    expect(closed[0].type).toBe('alerts_capped');
+    expect(closed[0].suppressed).toBe(15);
+    expect(g.takeClosedSummaries()).toHaveLength(0); // handed back once
+  });
+
   it('a flood of staff alerts from many addresses cannot hide off-allowlist alerts for the same centre', () => {
     const clock = makeClock();
     const g = new IngressGuard(

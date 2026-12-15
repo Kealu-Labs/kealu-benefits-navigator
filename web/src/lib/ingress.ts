@@ -292,6 +292,22 @@ export class IngressGuard {
     return out;
   }
 
+  /**
+   * Remove every cap summary whose hour has closed and return it with its final count, so the
+   * caller can log it once more. The stored copy in `_alerts` keeps the final count too.
+   */
+  takeClosedSummaries(): IngressAlert[] {
+    const hour = Math.floor(this._clock() / 3_600_000);
+    const out: IngressAlert[] = [];
+    for (const [k, a] of this._summaries) {
+      if (Math.floor(a.raisedAt / 3_600_000) < hour) {
+        out.push(a);
+        this._summaries.delete(k);
+      }
+    }
+    return out;
+  }
+
   private _pruneFailures(bucket: { failures: number[] }, now: number): void {
     const cutoff = now - this.settings.failVelocityWindowS * 1000;
     while (bucket.failures.length > 0 && bucket.failures[0] <= cutoff) bucket.failures.shift();

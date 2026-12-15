@@ -45,6 +45,18 @@ export async function POST(req: Request): Promise<Response> {
 
   const caller = callerAddress(req, guard.settings.trustedProxyHops);
   const check = guard.checkStaffSecret(centreId, staffSecret, caller);
+  for (const a of guard.takeClosedSummaries()) {
+    logAlert('ingress_alert', {
+      time: new Date().toISOString(),
+      alertId: a.id,
+      alertType: a.type,
+      alertState: a.state,
+      centreId: a.centreId,
+      address: a.address,
+      capType: a.capType,
+      suppressed: a.suppressed,
+    });
+  }
   logDiagnostic('ingress_staff_use', {
     time: new Date().toISOString(),
     route: '/api/staff/allow',
