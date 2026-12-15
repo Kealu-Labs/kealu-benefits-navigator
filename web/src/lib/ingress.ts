@@ -45,6 +45,7 @@ export interface IngressSettings {
   /**
    * Number of trusted proxies in front of the app. The caller address is the value
    * that many places from the right of X-Forwarded-For. 0 means the header is not trusted.
+   * Required: there is no default, because a wrong count lets a caller choose its own address.
    */
   trustedProxyHops: number;
   /** centre id -> secret */
@@ -75,6 +76,9 @@ export interface EntryResult {
   alerts: IngressAlert[];
 }
 
+/** What callerAddress returns when it cannot tell. It is never a real address and is never allowlisted. */
+export const UNKNOWN_ADDRESS = 'unknown';
+
 const CENTRE_ID_RE = /^[A-Z0-9_]{1,32}$/;
 const MIN_SECRET_BYTES = 32;
 const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -92,6 +96,20 @@ function intSetting(
   const n = Number(raw);
   if (!Number.isFinite(n) || n < min || n > max) {
     throw new Error(`ingress: setting ${name} must be a number from ${min} to ${max}`);
+  }
+  return n;
+}
+
+/**
+ * A whole-number setting with no default. The network path in front of the app is not
+ * known to the app, so the count of trusted proxies must be set on purpose.
+ */
+function requiredIntSetting(env: Record<string, string | undefined>, name: string, min: number, max: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === '') throw new Error(`ingress: setting ${name} must be set`);
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`ingress: setting ${name} must be a whole number from ${min} to ${max}`);
   }
   return n;
 }
@@ -135,7 +153,7 @@ export function loadIngressSettings(env: Record<string, string | undefined> = pr
     perCodeCap: intSetting(env, 'PER_CODE_CAP', 60, 1, 1000),
     offAllowlistFactor: intSetting(env, 'OFF_ALLOWLIST_FACTOR', 0.5, 0.1, 1),
     allowlistTtlS: intSetting(env, 'ALLOWLIST_TTL_S', 86_400, 60, 604_800),
-    trustedProxyHops: intSetting(env, 'TRUSTED_PROXY_HOPS', 1, 0, 5),
+    trustedProxyHops: requiredIntSetting(env, 'TRUSTED_PROXY_HOPS', 0, 5),
     centreSecrets,
     staffSecrets,
   };
@@ -194,6 +212,7 @@ export class IngressGuard {
   }
 
   isAllowlisted(centreId: string, address: string): boolean {
+    if (address === UNKNOWN_ADDRESS) return false;
     const key = `${centreId}|${address}`;
     const exp = this._allowlist.get(key);
     if (exp === undefined) return false;
@@ -205,8 +224,10 @@ export class IngressGuard {
   }
 
   /** Add an address for one centre with the allowlist expiry. */
-  allowAddress(centreId: string, address: string): void {
+  allowAddress(centreId: string, address: string): boolean {
+    if (address === UNKNOWN_ADDRESS) return false;
     this._allowlist.set(`${centreId}|${address}`, this._clock() + this.settings.allowlistTtlS * 1000);
+    return true;
   }
 
   /**
@@ -261,6 +282,7 @@ export class IngressGuard {
   confirmLegitimate(id: string): IngressAlert | null {
     const alert = this._alerts.get(id);
     if (!alert || alert.state !== 'OPEN' || alert.type !== 'off_allowlist_valid_code') return null;
+    if (alert.address === UNKNOWN_ADDRESS) return null;
     alert.state = 'CONFIRMED-LEGITIMATE';
     this.allowAddress(alert.centreId, alert.address);
     return alert;
@@ -385,11 +407,11 @@ export function _resetIngressGuard(): void {
  * except on the alert channel.
  */
 export function callerAddress(req: Request, hops: number): string {
-  if (hops < 1) return 'unknown';
+  if (hops < 1) return UNKNOWN_ADDRESS;
   const parts = (req.headers.get('x-forwarded-for') ?? '')
     .split(',')
     .map((p) => p.trim())
     .filter((p) => p.length > 0);
   const picked = parts[parts.length - hops];
-  return picked && picked.length <= 64 ? picked : 'unknown';
+  return picked && picked.length <= 64 ? picked : UNKNOWN_ADDRESS;
 }

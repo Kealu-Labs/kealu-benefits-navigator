@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import path from 'path';
+import { _resetIngressGuard } from '@/lib/ingress';
 import fs from 'fs';
 import os from 'os';
 
@@ -35,6 +36,8 @@ beforeEach(() => {
   // Save and override env
   originalEnv = { ...process.env };
   process.env.NEXT_RUNTIME = 'nodejs';
+  process.env.TRUSTED_PROXY_HOPS = '1';
+  _resetIngressGuard();
 });
 
 afterEach(() => {
@@ -43,6 +46,7 @@ afterEach(() => {
     fs.rmSync(tmpWorkforceDir, { recursive: true, force: true });
   }
   process.env = { ...originalEnv };
+  _resetIngressGuard();
 });
 
 // ---------------------------------------------------------------------------

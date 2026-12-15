@@ -16,7 +16,7 @@
  */
 
 import { NextResponse } from 'next/server';
-import { getIngressGuard, callerAddress } from '@/lib/ingress';
+import { getIngressGuard, callerAddress, UNKNOWN_ADDRESS } from '@/lib/ingress';
 import { logDiagnostic, logAlert } from '@/lib/telemetry';
 
 export async function POST(req: Request): Promise<Response> {
@@ -78,16 +78,21 @@ export async function POST(req: Request): Promise<Response> {
 
   if (typeof alertId === 'string') {
     const alert = guard.getAlert(alertId);
+    if (alert?.address === UNKNOWN_ADDRESS) {
+      return NextResponse.json({ error: 'Alert has no usable address' }, { status: 400 });
+    }
     if (!alert || alert.centreId !== centreId || !guard.confirmLegitimate(alertId)) {
       return NextResponse.json({ error: 'Alert not found or not open' }, { status: 404 });
     }
     added(alertId, alert.address, 'CONFIRMED-LEGITIMATE');
     return NextResponse.json({ ok: true, state: 'CONFIRMED-LEGITIMATE' });
   }
-  if (typeof address !== 'string' || address.length === 0 || address.length > 64) {
+  if (typeof address !== 'string' || address.length === 0 || address.length > 64 || address === UNKNOWN_ADDRESS) {
     return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
   }
-  guard.allowAddress(centreId, address);
+  if (!guard.allowAddress(centreId, address)) {
+    return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
+  }
   added(undefined, address);
   return NextResponse.json({ ok: true });
 }

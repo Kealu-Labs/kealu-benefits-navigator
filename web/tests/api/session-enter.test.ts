@@ -73,6 +73,7 @@ beforeEach(() => {
   vi.mocked(resolveKvr).mockReturnValue('/usr/local/bin/kvr');
   vi.mocked(getRunIdForSession).mockReturnValue(undefined);
   process.env.INGRESS_MODE = 'code';
+  process.env.TRUSTED_PROXY_HOPS = '1';
   process.env.INGRESS_SECRET_AUSTIN_A = SECRET;
   process.env.STAFF_SECRET_AUSTIN_A = STAFF;
   _resetIngressGuard();
@@ -86,6 +87,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   delete process.env.INGRESS_MODE;
+  delete process.env.TRUSTED_PROXY_HOPS;
   delete process.env.INGRESS_SECRET_AUSTIN_A;
   delete process.env.STAFF_SECRET_AUSTIN_A;
   _resetIngressGuard();
@@ -251,6 +253,31 @@ describe('POST /api/staff/allow', () => {
     expect(res.status).toBe(401);
     expect(logged.join('\n')).not.toContain('nope');
     expect(logged.map((l) => JSON.parse(l)).some((l) => l.event === 'ingress_staff_use')).toBe(true);
+  });
+
+  it('returns 400 for the address "unknown" and for an alert that carries it, and allowlists nothing', async () => {
+    expect((await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: STAFF, address: 'unknown' }))).status).toBe(400);
+    // A caller with no usable address (header missing) raises an alert holding 'unknown'.
+    process.env.INGRESS_MODE = 'deny-default';
+    _resetIngressGuard();
+    const noHeader = new Request('http://localhost/api/session/enter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: goodCode() }),
+    });
+    await enter(noHeader);
+    const alert = logged.map((l) => JSON.parse(l)).find((l) => l.event === 'ingress_alert' && l.alertType === 'off_allowlist_valid_code');
+    expect(alert.address).toBe('unknown');
+    const res = await staffAllow(staffReq({ centreId: 'AUSTIN_A', staffSecret: STAFF, alertId: alert.alertId }));
+    expect(res.status).toBe(400);
+    const again = await enter(
+      new Request('http://localhost/api/session/enter', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: goodCode() }),
+      }),
+    );
+    expect(again.status).toBe(401);
   });
 
   it('an unknown or huge centreId gets 400 and nothing is logged or alerted', async () => {

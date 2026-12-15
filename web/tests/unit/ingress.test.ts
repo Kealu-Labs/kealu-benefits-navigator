@@ -192,6 +192,24 @@ describe('allowlist is per centre', () => {
   });
 });
 
+describe('the unknown address is never a real address', () => {
+  it('allowAddress refuses it and isAllowlisted never reports it', () => {
+    const g = new IngressGuard(settings({ mode: 'deny-default' }));
+    expect(g.allowAddress('AUSTIN_A', 'unknown')).toBe(false);
+    expect(g.isAllowlisted('AUSTIN_A', 'unknown')).toBe(false);
+    expect(g.attempt(deriveCode(SECRET_A, Math.floor(Date.now() / 1000 / WINDOW_S)), 'unknown').outcome).toBe('denied');
+  });
+
+  it('confirming an alert that carries it is refused and allowlists nothing', () => {
+    const clock = makeClock();
+    const g = new IngressGuard(settings(), clock.now);
+    const alert = g.attempt(deriveCode(SECRET_A, win(clock.now())), 'unknown').alerts[0];
+    expect(alert.address).toBe('unknown');
+    expect(g.confirmLegitimate(alert.id)).toBeNull();
+    expect(g.isAllowlisted('AUSTIN_A', 'unknown')).toBe(false);
+  });
+});
+
 describe('staff secret failures', () => {
   it('limits failed tries per centre, and a wrong secret on one centre does not limit another', () => {
     const clock = makeClock();
@@ -274,7 +292,7 @@ describe('settings', () => {
   const secret = 'x'.repeat(32);
 
   it('defaults to deny-default and the design values', () => {
-    const s = loadIngressSettings({});
+    const s = loadIngressSettings({ TRUSTED_PROXY_HOPS: '1' });
     expect(s.mode).toBe('deny-default');
     expect([s.rotationWindowS, s.failVelocityLimit, s.failVelocityWindowS, s.failWaitS, s.perCodeCap, s.allowlistTtlS]).toEqual([
       600, 5, 60, 10, 60, 86_400,
@@ -282,19 +300,19 @@ describe('settings', () => {
   });
 
   it('reads limits from the environment', () => {
-    const s = loadIngressSettings({ ROTATION_WINDOW_S: '300', PER_CODE_CAP: '10' });
+    const s = loadIngressSettings({ TRUSTED_PROXY_HOPS: '1', ROTATION_WINDOW_S: '300', PER_CODE_CAP: '10' });
     expect(s.rotationWindowS).toBe(300);
     expect(s.perCodeCap).toBe(10);
   });
 
   it('refuses code mode with no centre secret', () => {
-    expect(() => loadIngressSettings({ INGRESS_MODE: 'code' })).toThrow(/INGRESS_SECRET/);
+    expect(() => loadIngressSettings({ TRUSTED_PROXY_HOPS: '1', INGRESS_MODE: 'code' })).toThrow(/INGRESS_SECRET/);
   });
 
   it('refuses a secret under 32 bytes without printing it', () => {
     let msg = '';
     try {
-      loadIngressSettings({ INGRESS_MODE: 'code', INGRESS_SECRET_AUSTIN_A: 'shortsecretvalue' });
+      loadIngressSettings({ TRUSTED_PROXY_HOPS: '1', INGRESS_MODE: 'code', INGRESS_SECRET_AUSTIN_A: 'shortsecretvalue' });
     } catch (e) {
       msg = (e as Error).message;
     }
@@ -304,6 +322,7 @@ describe('settings', () => {
 
   it('reads centre and staff secrets by centre id', () => {
     const s = loadIngressSettings({
+      TRUSTED_PROXY_HOPS: '1',
       INGRESS_MODE: 'code',
       INGRESS_SECRET_AUSTIN_A: secret,
       STAFF_SECRET_AUSTIN_A: secret,
@@ -318,13 +337,21 @@ describe('settings', () => {
       { ROTATION_WINDOW_S: '1' },
       { OFF_ALLOWLIST_FACTOR: '5' },
       { PER_CODE_CAP: '0' },
-      { TRUSTED_PROXY_HOPS: '-1' },
     ]) {
-      expect(() => loadIngressSettings(bad)).toThrow(/must be a number from/);
+      expect(() => loadIngressSettings({ TRUSTED_PROXY_HOPS: '1', ...bad })).toThrow(/must be a number from/);
     }
   });
 
+  it('refuses to start when TRUSTED_PROXY_HOPS is unset, empty, fractional or out of range', () => {
+    expect(() => loadIngressSettings({})).toThrow(/TRUSTED_PROXY_HOPS must be set/);
+    expect(() => loadIngressSettings({ TRUSTED_PROXY_HOPS: '' })).toThrow(/must be set/);
+    for (const bad of ['1.5', 'two', '-1', '6']) {
+      expect(() => loadIngressSettings({ TRUSTED_PROXY_HOPS: bad })).toThrow(/whole number/);
+    }
+    expect(loadIngressSettings({ TRUSTED_PROXY_HOPS: '0' }).trustedProxyHops).toBe(0);
+  });
+
   it('rejects an unknown mode', () => {
-    expect(() => loadIngressSettings({ INGRESS_MODE: 'open' })).toThrow(/INGRESS_MODE/);
+    expect(() => loadIngressSettings({ TRUSTED_PROXY_HOPS: '1', INGRESS_MODE: 'open' })).toThrow(/INGRESS_MODE/);
   });
 });
