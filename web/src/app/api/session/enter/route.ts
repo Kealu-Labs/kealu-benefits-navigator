@@ -57,6 +57,18 @@ export async function POST(req: Request): Promise<Response> {
 
   const address = callerAddress(req, guard.settings.trustedProxyHops);
   const result = guard.attempt(code, address);
+  for (const a of guard.takeClosedSummaries()) {
+    logAlert('ingress_alert', {
+      time: new Date().toISOString(),
+      alertId: a.id,
+      alertType: a.type,
+      alertState: a.state,
+      centreId: a.centreId,
+      address: a.address,
+      capType: a.capType,
+      suppressed: a.suppressed,
+    });
+  }
 
   // The access line: no code, no address, no applicant data. A refused try makes no session.
   logDiagnostic('ingress_attempt', {
