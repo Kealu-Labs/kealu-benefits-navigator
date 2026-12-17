@@ -87,7 +87,10 @@ const en = {
   // ── enter/page.tsx ───────────────────────────────────────────────────────
   enter_working: 'Checking your link…',
   enter_invalid: 'This link did not work. Ask the centre for a new one.',
-  enter_wait: 'Too many tries. Wait a few seconds and open the link again.',
+  enter_wait: 'Too many tries. Wait {s} seconds and open the link again.',
+  enter_signed_in: 'You are already signed in. Continue where you left off, or start over.',
+  enter_continue: 'Continue',
+  enter_start_over: 'Start over',
   enter_unavailable: 'The service is not available right now. Try again later.',
 } as const;
 
