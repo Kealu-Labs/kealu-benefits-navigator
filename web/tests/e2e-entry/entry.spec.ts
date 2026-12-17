@@ -65,8 +65,11 @@ test('a failed progress check submits nothing', async ({ page }) => {
 
 test('a valid entry leaves no code in the address after going back', async ({ page }) => {
   await page.goto('/');
+  const before = await page.evaluate(() => history.length);
   await page.goto(`/enter#${goodCode()}`);
   await page.waitForURL((u) => u.pathname === '/');
+  // One new entry at most: the /enter entry was replaced, not kept beside a copy with the code.
+  expect(await page.evaluate(() => history.length)).toBeLessThanOrEqual(before + 1);
   await page.goBack();
   expect(page.url()).not.toContain(goodCode());
   expect(page.url()).not.toContain('#');
