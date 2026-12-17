@@ -51,3 +51,23 @@ test('a visitor with progress is asked before the session is replaced', async ({
   await page.waitForURL((u) => u.pathname === '/');
   expect(enterPosts).toBe(1);
 });
+
+test('a failed progress check submits nothing', async ({ page }) => {
+  await page.route('**/api/session', (route) => route.fulfill({ status: 500, body: '{}' }));
+  let enterPosts = 0;
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && r.url().endsWith('/api/session/enter')) enterPosts++;
+  });
+  await page.goto(`/enter#${goodCode()}`);
+  await expect(page.getByRole('status')).toContainText(/not available|disponible|不可用/);
+  expect(enterPosts).toBe(0);
+});
+
+test('a valid entry leaves no code in the address after going back', async ({ page }) => {
+  await page.goto('/');
+  await page.goto(`/enter#${goodCode()}`);
+  await page.waitForURL((u) => u.pathname === '/');
+  await page.goBack();
+  expect(page.url()).not.toContain(goodCode());
+  expect(page.url()).not.toContain('#');
+});

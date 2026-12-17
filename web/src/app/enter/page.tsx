@@ -53,8 +53,9 @@ export default function EnterPage() {
       return;
     }
     codeRef.current = code;
-    void hasProgress().then(async (busy) => {
-      if (busy) setView('signed_in');
+    void hasProgress().then(async (state) => {
+      if (state === 'progress') setView('signed_in');
+      else if (state === 'unknown') setView('unavailable');
       else finish(await submitCode(code));
     });
   }, [router]);

@@ -69,17 +69,18 @@ export async function submitCode(
 }
 
 /**
- * True when the visitor already holds a session with intake progress. Entering again would
- * delete it, so the page asks first. Any failure reads as no progress, since the visitor then
- * has nothing the server can show to lose.
+ * Whether the visitor already holds a session with intake progress. Entering again would delete
+ * it, so the check guards a destructive step and fails closed: any failure reads 'unknown', and
+ * the page then submits nothing.
  */
-export async function hasProgress(doFetch: typeof fetch = fetch): Promise<boolean> {
+export async function hasProgress(doFetch: typeof fetch = fetch): Promise<'progress' | 'none' | 'unknown'> {
   try {
     const res = await doFetch('/api/session', { credentials: 'same-origin' });
-    if (res.status !== 200) return false;
+    if (res.status !== 200) return 'unknown';
     const b = (await res.json()) as { exists?: unknown; messages?: unknown; runId?: unknown };
-    return b.exists === true && ((Array.isArray(b.messages) && b.messages.length > 0) || !!b.runId);
+    if (typeof b.exists !== 'boolean' || !Array.isArray(b.messages)) return 'unknown';
+    return b.exists && (b.messages.length > 0 || !!b.runId) ? 'progress' : 'none';
   } catch {
-    return false;
+    return 'unknown';
   }
 }
