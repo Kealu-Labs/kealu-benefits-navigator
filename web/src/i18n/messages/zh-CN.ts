@@ -76,6 +76,12 @@ const zhCN: Messages = {
   lang_en: 'English',
   lang_es: 'Español',
   lang_zh_CN: '简体中文',
+
+  // ── enter/page.tsx ───────────────────────────────────────────────────────
+  enter_working: '正在检查您的链接…',
+  enter_invalid: '此链接无效。请向中心索取新链接。',
+  enter_wait: '尝试次数过多。请等待几秒钟后重新打开链接。',
+  enter_unavailable: '服务目前不可用。请稍后再试。',
 } as const;
 
 export default zhCN;

@@ -87,6 +87,12 @@ const es: Messages = {
   lang_en: 'English',
   lang_es: 'Español',
   lang_zh_CN: '简体中文',
+
+  // ── enter/page.tsx ───────────────────────────────────────────────────────
+  enter_working: 'Comprobando su enlace…',
+  enter_invalid: 'Este enlace no funcionó. Pida uno nuevo al centro.',
+  enter_wait: 'Demasiados intentos. Espere unos segundos y abra el enlace de nuevo.',
+  enter_unavailable: 'El servicio no está disponible en este momento. Inténtelo más tarde.',
 } as const;
 
 export default es;

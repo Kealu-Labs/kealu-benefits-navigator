@@ -83,6 +83,12 @@ const en = {
   lang_en: 'English',
   lang_es: 'Español',
   lang_zh_CN: '简体中文',
+
+  // ── enter/page.tsx ───────────────────────────────────────────────────────
+  enter_working: 'Checking your link…',
+  enter_invalid: 'This link did not work. Ask the centre for a new one.',
+  enter_wait: 'Too many tries. Wait a few seconds and open the link again.',
+  enter_unavailable: 'The service is not available right now. Try again later.',
 } as const;
 
 export default en;
