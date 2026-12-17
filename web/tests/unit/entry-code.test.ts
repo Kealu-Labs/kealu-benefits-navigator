@@ -60,15 +60,18 @@ describe('submitCode', () => {
 
 describe('hasProgress', () => {
   const j = (o: unknown, status = 200) => resp(status, {}, JSON.stringify(o));
-  it('is true only for a live session with messages or a run', async () => {
-    expect(await hasProgress(j({ exists: true, messages: [{ role: 'user' }], runId: null }))).toBe(true);
-    expect(await hasProgress(j({ exists: true, messages: [], runId: 'r1' }))).toBe(true);
-    expect(await hasProgress(j({ exists: true, messages: [], runId: null }))).toBe(false);
-    expect(await hasProgress(j({ exists: false, messages: [{ role: 'user' }], runId: null }))).toBe(false);
+  it('reads progress, none, and the real /api/session shape', async () => {
+    const real = { exists: true, currentTier: 1, messages: [{ role: 'user' }], runId: null, runStatus: 'idle' };
+    expect(await hasProgress(j(real))).toBe('progress');
+    expect(await hasProgress(j({ ...real, messages: [], runId: 'r1' }))).toBe('progress');
+    expect(await hasProgress(j({ ...real, messages: [] }))).toBe('none');
+    expect(await hasProgress(j({ ...real, exists: false }))).toBe('none');
   });
-  it('is false on an error status or a network failure', async () => {
-    expect(await hasProgress(j({}, 500))).toBe(false);
+  it('fails closed: an error status, a bad body or a network failure is unknown', async () => {
+    expect(await hasProgress(j({}, 500))).toBe('unknown');
+    expect(await hasProgress(j({}))).toBe('unknown');
+    expect(await hasProgress(resp(200, {}, '<html>'))).toBe('unknown');
     const boom = (async () => { throw new Error('net'); }) as unknown as typeof fetch;
-    expect(await hasProgress(boom)).toBe(false);
+    expect(await hasProgress(boom)).toBe('unknown');
   });
 });
