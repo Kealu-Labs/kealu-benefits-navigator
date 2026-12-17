@@ -91,7 +91,10 @@ const es: Messages = {
   // ── enter/page.tsx ───────────────────────────────────────────────────────
   enter_working: 'Comprobando su enlace…',
   enter_invalid: 'Este enlace no funcionó. Pida uno nuevo al centro.',
-  enter_wait: 'Demasiados intentos. Espere unos segundos y abra el enlace de nuevo.',
+  enter_wait: 'Demasiados intentos. Espere {s} segundos y abra el enlace de nuevo.',
+  enter_signed_in: 'Ya ha iniciado sesión. Continúe donde lo dejó o empiece de nuevo.',
+  enter_continue: 'Continuar',
+  enter_start_over: 'Empezar de nuevo',
   enter_unavailable: 'El servicio no está disponible en este momento. Inténtelo más tarde.',
 } as const;
 

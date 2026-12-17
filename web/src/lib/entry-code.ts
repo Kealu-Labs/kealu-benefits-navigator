@@ -45,11 +45,20 @@ export async function submitCode(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code }),
       credentials: 'same-origin',
+      redirect: 'error',
     });
   } catch {
     return { kind: 'unavailable' };
   }
-  if (res.ok) return { kind: 'entered' };
+  if (res.status === 200) {
+    try {
+      const body = (await res.json()) as { ok?: unknown };
+      if (body?.ok === true) return { kind: 'entered' };
+    } catch {
+      /* fall through */
+    }
+    return { kind: 'unavailable' };
+  }
   if (res.status === 401 || res.status === 400) return { kind: 'invalid' };
   if (res.status === 429) {
     let retryAfterS = Number(res.headers.get('Retry-After'));
@@ -57,4 +66,20 @@ export async function submitCode(
     return { kind: 'wait', retryAfterS };
   }
   return { kind: 'unavailable' };
+}
+
+/**
+ * True when the visitor already holds a session with intake progress. Entering again would
+ * delete it, so the page asks first. Any failure reads as no progress, since the visitor then
+ * has nothing the server can show to lose.
+ */
+export async function hasProgress(doFetch: typeof fetch = fetch): Promise<boolean> {
+  try {
+    const res = await doFetch('/api/session', { credentials: 'same-origin' });
+    if (res.status !== 200) return false;
+    const b = (await res.json()) as { exists?: unknown; messages?: unknown; runId?: unknown };
+    return b.exists === true && ((Array.isArray(b.messages) && b.messages.length > 0) || !!b.runId);
+  } catch {
+    return false;
+  }
 }

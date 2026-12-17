@@ -80,7 +80,10 @@ const zhCN: Messages = {
   // ── enter/page.tsx ───────────────────────────────────────────────────────
   enter_working: '正在检查您的链接…',
   enter_invalid: '此链接无效。请向中心索取新链接。',
-  enter_wait: '尝试次数过多。请等待几秒钟后重新打开链接。',
+  enter_wait: '尝试次数过多。请等待 {s} 秒后重新打开链接。',
+  enter_signed_in: '您已登录。可以继续上次的进度，也可以重新开始。',
+  enter_continue: '继续',
+  enter_start_over: '重新开始',
   enter_unavailable: '服务目前不可用。请稍后再试。',
 } as const;
 
